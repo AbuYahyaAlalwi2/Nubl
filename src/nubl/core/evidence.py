@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +41,23 @@ class EvidenceStore:
         if actual != digest:
             raise IOError("ملف دليل موجود ببصمة لا تطابق اسمه")
 
+    @staticmethod
+    def _cleanup_temporary(path: Path) -> None:
+        """Remove a staging file, including Windows' read-only file attribute."""
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            try:
+                os.chmod(path, stat.S_IWRITE)
+                path.unlink()
+            except FileNotFoundError:
+                return
+
     def save(self, content: bytes, *, kind: str, tool_name: str, tool_version: str,
              program_id: int | None = None, asset_host: str | None = None,
              source_url: str | None = None, capability_id: str | None = None,
@@ -73,15 +91,18 @@ class EvidenceStore:
                 # Never replace an existing object; it must independently verify.
                 self._existing_file_digest(path, digest)
             else:
-                try:
-                    path.chmod(0o400)
-                except OSError:
-                    pass
+                # On Windows chmod(0o400) is a read-only DOS attribute, not an
+                # ACL. It prevents legitimate cleanup without providing the
+                # POSIX permission guarantee. Integrity remains enforced by the
+                # content-addressed name and every verify/derive read.
+                if os.name != "nt":
+                    try:
+                        path.chmod(0o400)
+                    except OSError:
+                        pass
         finally:
             try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+                self._cleanup_temporary(temporary)
             except OSError:
                 # Do not hide the original write/publication error.
                 if not published:

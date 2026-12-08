@@ -96,18 +96,22 @@ def create_backup(source: Any, archive_path: str | os.PathLike[str]) -> Path:
         fd, temp_name = tempfile.mkstemp(prefix=".nubl-backup-", suffix=".sqlite3", dir=archive.parent)
         os.close(fd)
         temp_db = Path(temp_name)
-        with sqlite3.connect(str(temp_db)) as destination:
-            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
-            def check_size(_status: int, _remaining: int, total: int) -> None:
-                if total * page_size > _MAX_DB_BYTES:
+        destination = sqlite3.connect(str(temp_db))
+        try:
+            with destination:
+                page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+                def check_size(_status: int, _remaining: int, total: int) -> None:
+                    if total * page_size > _MAX_DB_BYTES:
+                        raise BackupError("حجم قاعدة البيانات يتجاوز حد النسخ الاحتياطي")
+                if connection.execute("PRAGMA page_count").fetchone()[0] * page_size > _MAX_DB_BYTES:
                     raise BackupError("حجم قاعدة البيانات يتجاوز حد النسخ الاحتياطي")
-            if connection.execute("PRAGMA page_count").fetchone()[0] * page_size > _MAX_DB_BYTES:
-                raise BackupError("حجم قاعدة البيانات يتجاوز حد النسخ الاحتياطي")
-            connection.backup(destination, pages=16, progress=check_size)
-            result = destination.execute("PRAGMA integrity_check").fetchone()
-            if not result or result[0] != "ok":
-                raise BackupIntegrityError("فشل فحص سلامة نسخة SQLite")
-            destination.commit()
+                connection.backup(destination, pages=16, progress=check_size)
+                result = destination.execute("PRAGMA integrity_check").fetchone()
+                if not result or result[0] != "ok":
+                    raise BackupIntegrityError("فشل فحص سلامة نسخة SQLite")
+                destination.commit()
+        finally:
+            destination.close()
         digest = _sha256(temp_db)
         manifest = {
             "format": "nubl-sqlite-backup",
@@ -193,10 +197,14 @@ def restore_backup(archive_path: str | os.PathLike[str], destination: str | os.P
                     shutil.copyfileobj(input_stream, output)
             if _sha256(staged) != manifest["sha256"]:
                 raise BackupIntegrityError("فشل التحقق من سلامة محتوى الأرشيف")
-        with sqlite3.connect(str(staged)) as connection:
-            result = connection.execute("PRAGMA integrity_check").fetchone()
-            if not result or result[0] != "ok":
-                raise BackupIntegrityError("قاعدة البيانات المستعادة تالفة")
+        connection = sqlite3.connect(str(staged))
+        try:
+            with connection:
+                result = connection.execute("PRAGMA integrity_check").fetchone()
+                if not result or result[0] != "ok":
+                    raise BackupIntegrityError("قاعدة البيانات المستعادة تالفة")
+        finally:
+            connection.close()
         if target.exists() or Path(str(target) + "-wal").exists() or Path(str(target) + "-shm").exists():
             raise RestoreDestinationError("وجهة الاستعادة ظهرت أثناء العملية")
         # Never replace a destination created since our earlier existence check.
