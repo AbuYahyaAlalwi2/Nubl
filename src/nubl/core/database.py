@@ -1,6 +1,7 @@
 """SQLite persistence for the Nubl local-first research lab."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -8,6 +9,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlsplit
+
+from .hosts import normalize_scope_pattern
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -180,15 +184,112 @@ class Database:
             rows = self._conn.execute("SELECT * FROM programs ORDER BY name COLLATE NOCASE").fetchall()
             return [dict(row) for row in rows]
 
+    def add_policy_snapshot(self, program_id: int, source_url: str, content: str) -> dict[str, Any]:
+        """Store an immutable local text snapshot; this method never fetches URLs."""
+        source_url = source_url.strip()
+        parsed = urlsplit(source_url)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("يجب أن يكون مصدر السياسة رابط HTTP أو HTTPS صالحاً")
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("لا تحفظ رابط سياسة يتضمن بيانات اعتماد أو معاملات أو جزءاً إضافياً")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("نص السياسة فارغ أو غير صالح")
+        if len(content) > 2_000_000:
+            raise ValueError("نص السياسة أكبر من حد التخزين المحلي (2 MB)")
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT id, content_sha256, captured_at, reviewed FROM policies "
+                "WHERE program_id=? AND content_sha256=? AND source_url=? ORDER BY id DESC LIMIT 1",
+                (program_id, digest, source_url),
+            ).fetchone()
+            if existing:
+                return {**dict(existing), "duplicate": True}
+            captured_at = utc_now()
+            cur = conn.execute(
+                "INSERT INTO policies(program_id,source_url,content,content_sha256,captured_at,reviewed) "
+                "VALUES(?,?,?,?,?,0)",
+                (program_id, source_url, content, digest, captured_at),
+            )
+            policy_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
+                ("policy.snapshot_saved", str(policy_id), json.dumps({
+                    "program_id": program_id, "sha256": digest, "source_url": source_url,
+                }, ensure_ascii=False, sort_keys=True), utc_now()),
+            )
+            return {"id": policy_id, "content_sha256": digest, "captured_at": captured_at,
+                    "reviewed": 0, "duplicate": False}
+
+    def list_policies(self, program_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id,program_id,source_url,content_sha256,captured_at,reviewed "
+                "FROM policies WHERE program_id=? ORDER BY captured_at DESC,id DESC",
+                (program_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def get_policy_snapshot(self, policy_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM policies WHERE id=?", (policy_id,)).fetchone()
+            return dict(row) if row else None
+
+    def mark_policy_reviewed(self, policy_id: int, reviewed: bool = True) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute("UPDATE policies SET reviewed=? WHERE id=?", (int(reviewed), policy_id))
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
+                    ("policy.reviewed" if reviewed else "policy.review_reopened", str(policy_id), "{}", utc_now()),
+                )
+            return bool(cur.rowcount)
+
     def add_asset(self, program_id: int, host: str, scope_status: str, notes: str = "") -> int:
         if scope_status not in {"in_scope", "out_of_scope", "needs_review"}:
             raise ValueError("حالة النطاق غير صالحة")
+        host = normalize_scope_pattern(host)
         with self.transaction() as conn:
             cur = conn.execute(
                 "INSERT INTO assets(program_id,host,scope_status,notes,created_at) VALUES(?,?,?,?,?)",
                 (program_id, host, scope_status, notes, utc_now()),
             )
-            return int(cur.lastrowid)
+            asset_id = int(cur.lastrowid)
+            conn.execute(
+                "INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
+                ("asset.recorded", str(asset_id), json.dumps({
+                    "program_id": program_id, "host": host, "scope_status": scope_status,
+                }, ensure_ascii=False, sort_keys=True), utc_now()),
+            )
+            return asset_id
+
+    def list_assets(self, program_id: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM assets WHERE program_id=? ORDER BY host COLLATE NOCASE",
+                (program_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+    def update_asset_scope(self, program_id: int, asset_id: int, status: str, notes: str) -> bool:
+        if status not in {"in_scope", "out_of_scope", "needs_review"}:
+            raise ValueError("حالة النطاق غير صالحة")
+        if not notes.strip():
+            raise ValueError("ملاحظات المراجعة مطلوبة")
+        with self.transaction() as conn:
+            previous = conn.execute("SELECT scope_status FROM assets WHERE id=? AND program_id=?",
+                                    (asset_id, program_id)).fetchone()
+            if previous is None:
+                return False
+            conn.execute("UPDATE assets SET scope_status=?, notes=? WHERE id=? AND program_id=?",
+                         (status, notes.strip(), asset_id, program_id))
+            conn.execute(
+                "INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
+                ("asset.scope_reviewed", str(asset_id), json.dumps({
+                    "program_id": program_id, "from": previous["scope_status"], "to": status,
+                }, ensure_ascii=False, sort_keys=True), utc_now()),
+            )
+            return True
 
     def create_capability(self, data: dict[str, Any]) -> None:
         with self.transaction() as conn:
