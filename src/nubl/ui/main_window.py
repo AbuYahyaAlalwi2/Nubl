@@ -1,18 +1,23 @@
 """Initial Arabic desktop shell for Nubl. Network research is intentionally disabled."""
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QFileDialog, QFormLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QTabWidget, QTableWidget, QTableWidgetItem,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
+    QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from nubl.core.database import Database
+from nubl.core.derivation import DerivationEngine
 from nubl.core.evidence import EvidenceStore
+from nubl.core.backup import create_backup
 from nubl.core.jobs import JobManager
+from nubl.core.policy_diff import compare_policy_texts
+from nubl.core.policies import extract_scope_candidates
 
 
 class MainWindow(QMainWindow):
@@ -22,9 +27,10 @@ class MainWindow(QMainWindow):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db = Database(data_dir / "nubl.sqlite3")
         self.evidence_store = EvidenceStore(data_dir / "evidence", self.db)
+        self.derivation_engine = DerivationEngine(self.db, self.evidence_store)
         self.jobs = JobManager(self.db)
         self.setWindowTitle("Nubl — مختبر أبحاث المكافآت")
-        self.resize(1000, 680)
+        self.resize(1100, 850)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         tabs = QTabWidget()
@@ -42,13 +48,13 @@ class MainWindow(QMainWindow):
         heading.setStyleSheet("font-size: 24px; font-weight: 600; padding: 10px")
         layout.addWidget(heading)
         layout.addWidget(QLabel(
-            "هذه نسخة تأسيسية محلية: إدارة البرامج، تخزين الأدلة مع SHA-256، "
-            "والتحقق الأساسي من النطاق والتصاريح."
+            "نسخة محلية لإدارة البرامج، حفظ نسخ السياسات، تسجيل الأصول للمراجعة، "
+            "وتخزين الأدلة ببصمة SHA-256."
         ))
         warning = QLabel(
-            "الفحوصات الشبكية النشطة، جمع المصادر الخارجية، الذكاء الاصطناعي، "
-            "المتصفح، ومختبرات الاختبار المتقدمة غير مفعّلة بعد. لا يبدأ التطبيق "
-            "أي اتصال بهدف تلقائياً."
+            "الفحوصات الشبكية وجلب السياسات والذكاء الاصطناعي والمتصفح غير مفعّلة. "
+            "استيراد السياسة يقرأ ملفاً محلياً فقط، ولا يرسل بيانات إلى الإنترنت. "
+            "مرشحات النطاق لا تصبح مصرحاً بها تلقائياً."
         )
         warning.setWordWrap(True)
         warning.setStyleSheet("background:#fff3cd; color:#664d03; padding:14px; border-radius:6px")
@@ -62,28 +68,79 @@ class MainWindow(QMainWindow):
     def _programs(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.addWidget(QLabel("البرامج"))
         self.program_table = QTableWidget(0, 3)
-        self.program_table.setHorizontalHeaderLabels(["المعرّف", "اسم البرنامج", "رابط المنصة"])
+        self.program_table.setHorizontalHeaderLabels(["المعرّف", "اسم البرنامج", "رابط السياسة"])
         self.program_table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.program_table)
-        add = QPushButton("إضافة برنامج")
-        add.clicked.connect(self._add_program)
-        layout.addWidget(add)
+        self.program_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        layout.addWidget(self.program_table, 1)
+
+        program_buttons = QHBoxLayout()
+        add_program = QPushButton("إضافة برنامج")
+        add_program.clicked.connect(self._add_program)
+        program_buttons.addWidget(add_program)
+        import_policy = QPushButton("استيراد نسخة سياسة محلية")
+        import_policy.clicked.connect(self._import_policy)
+        program_buttons.addWidget(import_policy)
+        add_asset = QPushButton("تسجيل أصل")
+        add_asset.clicked.connect(self._add_asset)
+        program_buttons.addWidget(add_asset)
+        layout.addLayout(program_buttons)
+
+        layout.addWidget(QLabel("الأصول المسجلة للبرنامج المحدد"))
+        self.asset_table = QTableWidget(0, 3)
+        self.asset_table.setHorizontalHeaderLabels(["الأصل", "الحالة", "ملاحظات المراجعة"])
+        self.asset_table.horizontalHeader().setStretchLastSection(True)
+        self.asset_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        layout.addWidget(self.asset_table, 1)
+        review_asset = QPushButton("مراجعة حالة الأصل المحدد")
+        review_asset.clicked.connect(self._review_asset)
+        layout.addWidget(review_asset)
+
+        layout.addWidget(QLabel("نسخ السياسات المحفوظة للبرنامج المحدد"))
+        self.policy_table = QTableWidget(0, 4)
+        self.policy_table.setHorizontalHeaderLabels(["#", "SHA-256", "التوقيت (UTC)", "حالة المراجعة"])
+        self.policy_table.horizontalHeader().setStretchLastSection(True)
+        self.policy_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        layout.addWidget(self.policy_table, 1)
+        view_policy = QPushButton("عرض النص الأصلي ومراجعته")
+        view_policy.clicked.connect(self._open_policy)
+        layout.addWidget(view_policy)
+        compare_policy = QPushButton("مقارنة أحدث نسختين")
+        compare_policy.clicked.connect(self._compare_policies)
+        layout.addWidget(compare_policy)
+
+        self.program_table.itemSelectionChanged.connect(self._refresh_assets)
+        self.policy_table.itemDoubleClicked.connect(self._open_policy)
         self._refresh_programs()
         return page
 
     def _evidence(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
-        hint = QLabel("استيراد ملف محلي إلى مخزن أدلة للقراءة فقط مع بصمة SHA-256. لا تُضف ملفات تحتوي أسراراً أو بيانات شخصية.")
+        hint = QLabel(
+            "استيراد ملف محلي إلى مخزن أدلة للقراءة فقط مع بصمة SHA-256. "
+            "يمكن اختيار دليل محفوظ ثم تشغيل قاعدة NUBL-FINDING التجريبية محلياً؛ "
+            "الناتج مرشح للمراجعة وليس كشف ثغرة أو تأكيداً تلقائياً."
+        )
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        evidence_buttons = QHBoxLayout()
         import_button = QPushButton("استيراد ملف دليل")
         import_button.clicked.connect(self._import_evidence)
-        layout.addWidget(import_button)
+        evidence_buttons.addWidget(import_button)
+        derive_button = QPushButton("اشتقاق مرشح من المحدد")
+        derive_button.clicked.connect(self._derive_selected_evidence)
+        evidence_buttons.addWidget(derive_button)
+        backup_button = QPushButton("حفظ نسخة SQLite")
+        backup_button.clicked.connect(self._save_sqlite_backup)
+        evidence_buttons.addWidget(backup_button)
+        layout.addLayout(evidence_buttons)
         self.evidence_table = QTableWidget(0, 5)
         self.evidence_table.setHorizontalHeaderLabels(["النوع", "SHA-256", "الأداة", "التوقيت (UTC)", "الحساسية"])
         self.evidence_table.horizontalHeader().setStretchLastSection(True)
+        self.evidence_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.evidence_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         layout.addWidget(self.evidence_table)
         self._refresh_evidence()
         return page
@@ -93,10 +150,11 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.addWidget(QLabel("ضوابط النسخة الحالية"))
         for line in (
-            "• لا توجد أداة فحص شبكي مدمجة أو تشغيل تلقائي على أهداف.",
+            "• لا توجد أداة فحص شبكي أو جلب تلقائي للسياسات.",
+            "• نص السياسة المستورد يحفظ محلياً دون تشفير؛ استورد السياسات العامة فقط.",
+            "• استخراج أسماء النطاقات يعطي مرشحات تحتاج مراجعة، ولا ينشئ تصريحاً.",
             "• التصاريح يجب أن تكون معتمدة وصالحة ومحددة الأصول والإجراءات.",
             "• لا توجد مفاتيح API أو كلمات مرور محفوظة في قاعدة البيانات.",
-            "• ملفات الأدلة تحفظ محلياً، وتُسجّل بصماتها وتوقيتاتها.",
             "• الإيقاف الطارئ يوقف المهام التعاونية؛ لا يقتل عملية نظام قسراً.",
         ):
             label = QLabel(line)
@@ -106,32 +164,256 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
-    def _refresh_programs(self) -> None:
+    def _refresh_programs(self, select_id: int | None = None) -> None:
         items = self.db.list_programs()
         self.program_table.setRowCount(len(items))
         for row, item in enumerate(items):
             for col, value in enumerate((item["id"], item["name"], item["platform_url"] or "")):
                 self.program_table.setItem(row, col, QTableWidgetItem(str(value)))
+            if select_id is not None and item["id"] == select_id:
+                self.program_table.selectRow(row)
+                self.program_table.setCurrentCell(row, 0)
+        self._refresh_assets()
+
+    def _selected_program(self) -> dict | None:
+        row = self.program_table.currentRow()
+        if row < 0 or self.program_table.item(row, 0) is None:
+            return None
+        program_id = int(self.program_table.item(row, 0).text())
+        return next((item for item in self.db.list_programs() if item["id"] == program_id), None)
+
+    def _refresh_assets(self) -> None:
+        if not hasattr(self, "asset_table"):
+            return
+        program = self._selected_program()
+        assets = self.db.list_assets(program["id"]) if program else []
+        policies = self.db.list_policies(program["id"]) if program else []
+        labels = {"in_scope": "داخل النطاق (مراجَع يدوياً)",
+                  "out_of_scope": "خارج النطاق (مراجَع يدوياً)",
+                  "needs_review": "بحاجة إلى مراجعة"}
+        self.asset_table.setRowCount(len(assets))
+        for row, asset in enumerate(assets):
+            values = (asset["host"], labels.get(asset["scope_status"], asset["scope_status"]), asset["notes"])
+            for col, value in enumerate(values):
+                self.asset_table.setItem(row, col, QTableWidgetItem(str(value)))
+        self.policy_table.setRowCount(len(policies))
+        for row, policy in enumerate(policies):
+            review_status = "تمت مراجعتها يدوياً" if policy["reviewed"] else "بانتظار المراجعة"
+            values = (policy["id"], policy["content_sha256"], policy["captured_at"], review_status)
+            for col, value in enumerate(values):
+                self.policy_table.setItem(row, col, QTableWidgetItem(str(value)))
+
+    def _selected_policy_id(self) -> int | None:
+        row = self.policy_table.currentRow()
+        if row < 0 or self.policy_table.item(row, 0) is None:
+            return None
+        return int(self.policy_table.item(row, 0).text())
 
     def _add_program(self) -> None:
         name, ok = QInputDialog.getText(self, "برنامج جديد", "اسم البرنامج:")
         if not ok or not name.strip():
             return
-        url, ok = QInputDialog.getText(self, "رابط السياسة", "رابط المنصة/السياسة (اختياري):")
+        url, ok = QInputDialog.getText(self, "رابط السياسة", "رابط السياسة العام (اختياري):")
         if not ok:
             return
         try:
-            self.db.add_program(name, url.strip() or None)
+            program_id = self.db.add_program(name, url.strip() or None)
         except Exception as exc:
             QMessageBox.critical(self, "تعذر الحفظ", str(exc))
             return
-        self._refresh_programs()
+        self._refresh_programs(select_id=program_id)
+
+    def _add_asset(self) -> None:
+        program = self._selected_program()
+        if not program:
+            QMessageBox.information(self, "اختر برنامجاً", "حدد برنامجاً أولاً لتسجيل الأصل.")
+            return
+        host, ok = QInputDialog.getText(self, "تسجيل أصل للمراجعة", "اسم DNS أو نمط مثل *.example.com:")
+        if not ok or not host.strip():
+            return
+        options = ["بحاجة إلى مراجعة", "داخل النطاق — بعد مراجعة السياسة", "خارج النطاق — بعد مراجعة السياسة"]
+        choice, ok = QInputDialog.getItem(self, "حالة الأصل", "اختر الحالة بناءً على السياسة:", options, 0, False)
+        if not ok:
+            return
+        status = {options[0]: "needs_review", options[1]: "in_scope", options[2]: "out_of_scope"}[choice]
+        try:
+            self.db.add_asset(program["id"], host, status, "إدخال يدوي؛ راجع نسخة السياسة المحفوظة.")
+        except Exception as exc:
+            QMessageBox.critical(self, "تعذر تسجيل الأصل", str(exc))
+            return
+        self._refresh_assets()
+
+    def _review_asset(self) -> None:
+        program = self._selected_program()
+        row = self.asset_table.currentRow()
+        if not program or row < 0 or self.asset_table.item(row, 0) is None:
+            QMessageBox.information(self, "اختر أصلاً", "حدد البرنامج والأصل المراد مراجعته أولاً.")
+            return
+        host = self.asset_table.item(row, 0).text()
+        asset = next((a for a in self.db.list_assets(program["id"]) if a["host"] == host), None)
+        if not asset:
+            return
+        options = ["بحاجة إلى مراجعة", "داخل النطاق — بعد مراجعة السياسة", "خارج النطاق — بعد مراجعة السياسة"]
+        choice, ok = QInputDialog.getItem(self, "مراجعة الأصل", "اختر حالة الأصل بعد مراجعة السياسة:", options, 0, False)
+        if not ok:
+            return
+        notes, ok = QInputDialog.getText(self, "ملاحظة المراجعة", "اشرح مرجع ومبرر القرار:")
+        if not ok:
+            return
+        status = {options[0]: "needs_review", options[1]: "in_scope", options[2]: "out_of_scope"}[choice]
+        try:
+            self.db.update_asset_scope(program["id"], asset["id"], status, notes)
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذر حفظ المراجعة", str(exc))
+            return
+        self._refresh_assets()
+
+    def _compare_policies(self) -> None:
+        program = self._selected_program()
+        policies = self.db.list_policies(program["id"]) if program else []
+        if len(policies) < 2:
+            QMessageBox.information(self, "نسخ غير كافية", "احفظ نسختين على الأقل لمقارنة التغييرات.")
+            return
+        newest = self.db.get_policy_snapshot(policies[0]["id"])
+        previous = self.db.get_policy_snapshot(policies[1]["id"])
+        try:
+            diff = compare_policy_texts(previous["content"], newest["content"])
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذرت المقارنة", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("مقارنة أحدث نسختين — لا تعدّل النطاق تلقائياً")
+        dialog.resize(900, 650)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"السابقة #{previous['id']} ← الجديدة #{newest['id']}"))
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(diff)
+        layout.addWidget(text)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _import_policy(self) -> None:
+        programs = self.db.list_programs()
+        if not programs:
+            QMessageBox.information(self, "أضف برنامجاً", "أنشئ برنامجاً أولاً ثم استورد نسخته المحلية من السياسة.")
+            return
+        file_name, _ = QFileDialog.getOpenFileName(self, "اختر ملف نص سياسة", "", "Text files (*.txt *.md *.html);;All files (*)")
+        if not file_name:
+            return
+        path = Path(file_name)
+        try:
+            if path.stat().st_size > 2_000_000:
+                raise ValueError("حجم الملف يتجاوز حد 2 MB.")
+            content = path.read_bytes().decode("utf-8-sig")
+            candidates = extract_scope_candidates(content)
+        except UnicodeDecodeError:
+            QMessageBox.warning(self, "ترميز غير مدعوم", "تعذر قراءة الملف كـ UTF-8. لم يُحفظ أي محتوى.")
+            return
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذر تحليل الملف", str(exc))
+            return
+
+        labels = [f"{item['name']} (#{item['id']})" for item in programs]
+        selection, ok = QInputDialog.getItem(self, "البرنامج", "اربط نسخة السياسة ببرنامج:", labels, 0, False)
+        if not ok:
+            return
+        program = programs[labels.index(selection)]
+        default_url = program["platform_url"] or ""
+        source_url, ok = QInputDialog.getText(self, "مصدر السياسة", "رابط السياسة العام (مرجع فقط؛ لن يُفتح):", text=default_url)
+        if not ok:
+            return
+        answer = QMessageBox.question(
+            self,
+            "حفظ محلي",
+            "سيُحفظ نص السياسة محلياً دون تشفير، وقد يحتوي الملف على معلومات حساسة. "
+            "لن يُرسل شيء إلى الإنترنت. تابع فقط إذا كان الملف مناسباً للحفظ المحلي.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            snapshot = self.db.add_policy_snapshot(program["id"], source_url, content)
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذر حفظ السياسة", str(exc))
+            return
+
+        if candidates:
+            rendered = "\n".join(f"• {item.host} — السطر {item.line_number}" for item in candidates[:100])
+            if len(candidates) > 100:
+                rendered += f"\n… وعناصر أخرى ({len(candidates)} مرشحاً إجمالاً)"
+            prefix = "تطابق المحتوى مع نسخة محفوظة سابقاً" if snapshot["duplicate"] else "حُفظت نسخة جديدة"
+            prompt = (
+                f"{prefix} #{snapshot['id']} ببصمة SHA-256:\n{snapshot['content_sha256']}\n\n"
+                f"مرشحات مستخرجة (ليست تصريحاً):\n{rendered}\n\n"
+                "هل تريد تسجيل هذه المرشحات كأصول «بحاجة إلى مراجعة»؟ لن يُعلّم أي منها داخل النطاق."
+            )
+            if QMessageBox.question(self, "مراجعة مرشحات النطاق", prompt,
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+                inserted = 0
+                for candidate in candidates:
+                    try:
+                        self.db.add_asset(
+                            program["id"], candidate.host, "needs_review",
+                            f"مرشح من نسخة السياسة #{snapshot['id']}، السطر {candidate.line_number}؛ يحتاج مراجعة بشرية.",
+                        )
+                        inserted += 1
+                    except sqlite3.IntegrityError:
+                        continue  # The same asset was already entered for this program.
+                    except Exception as exc:
+                        QMessageBox.warning(self, "توقف التسجيل", f"أُضيف {inserted} مرشحاً قبل الخطأ:\n{exc}")
+                        break
+        else:
+            QMessageBox.information(
+                self, "تم الحفظ",
+                f"حُفظت نسخة السياسة #{snapshot['id']} ببصمة SHA-256:\n{snapshot['content_sha256']}\n"
+                "لم يُعثر على مرشحات DNS تلقائياً.",
+            )
+        self._refresh_assets()
+
+    def _open_policy(self, *_args) -> None:
+        policy_id = self._selected_policy_id()
+        if policy_id is None:
+            QMessageBox.information(self, "اختر نسخة", "حدد نسخة سياسة محفوظة أولاً.")
+            return
+        policy = self.db.get_policy_snapshot(policy_id)
+        if not policy:
+            QMessageBox.warning(self, "غير موجودة", "لم تعد نسخة السياسة متاحة.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"نسخة السياسة #{policy_id} — نص أصلي للقراءة فقط")
+        dialog.resize(950, 700)
+        layout = QVBoxLayout(dialog)
+        metadata = QLabel(
+            f"المصدر: {policy['source_url']}\nالتاريخ UTC: {policy['captured_at']}\n"
+            f"SHA-256: {policy['content_sha256']}"
+        )
+        metadata.setWordWrap(True)
+        layout.addWidget(metadata)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(policy["content"])
+        layout.addWidget(text)
+        reviewed = QCheckBox("راجعت النص الأصلي وتأكدت من دقته بالنسبة إلى هذا البرنامج")
+        reviewed.setChecked(bool(policy["reviewed"]))
+        layout.addWidget(reviewed)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+        if reviewed.isChecked() != bool(policy["reviewed"]):
+            self.db.mark_policy_reviewed(policy_id, reviewed.isChecked())
+            self._refresh_assets()
 
     def _import_evidence(self) -> None:
         file_path, _ = QFileDialog.getOpenFileName(self, "اختر ملف دليل")
         if not file_path:
             return
-        kind, ok = QInputDialog.getText(self, "نوع الدليل", "مثال: policy_snapshot أو local_note:")
+        kind, ok = QInputDialog.getText(self, "نوع الدليل", "مثال: local_note أو policy_snapshot:")
         if not ok or not kind.strip():
             return
         try:
@@ -154,7 +436,93 @@ class MainWindow(QMainWindow):
         for row, item in enumerate(items):
             values = (item["kind"], item["sha256"], item["tool_name"], item["captured_at"], item["sensitivity"])
             for col, value in enumerate(values):
-                self.evidence_table.setItem(row, col, QTableWidgetItem(str(value)))
+                table_item = QTableWidgetItem(str(value))
+                if col == 0:
+                    table_item.setData(Qt.ItemDataRole.UserRole, item["id"])
+                self.evidence_table.setItem(row, col, table_item)
+
+    def _selected_evidence_ids(self) -> list[str]:
+        """Return selected evidence IDs, preserving table order and removing duplicates."""
+        ids: list[str] = []
+        selected_rows = {index.row() for index in self.evidence_table.selectionModel().selectedRows()}
+        if not selected_rows and self.evidence_table.currentRow() >= 0:
+            selected_rows.add(self.evidence_table.currentRow())
+        for row in sorted(selected_rows):
+            item = self.evidence_table.item(row, 0)
+            evidence_id = item.data(Qt.ItemDataRole.UserRole) if item else None
+            if evidence_id and evidence_id not in ids:
+                ids.append(str(evidence_id))
+        return ids
+
+    def _derive_selected_evidence(self) -> None:
+        evidence_ids = self._selected_evidence_ids()
+        if not evidence_ids:
+            QMessageBox.information(self, "اختر دليلاً", "حدد دليلاً محفوظاً واحداً على الأقل قبل الاشتقاق.")
+            return
+        try:
+            result = self.derivation_engine.derive(evidence_ids)
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذر الاشتقاق", str(exc))
+            return
+        self._present_derivation_result(result)
+
+    def _present_derivation_result(self, result) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("نتيجة مرشحة — NUBL-FINDING")
+        dialog.resize(760, 520)
+        layout = QVBoxLayout(dialog)
+        warning = QLabel(
+            "هذه نتيجة مرشحة تجريبية من قاعدة NUBL-FINDING المحلية. "
+            "ليست كشف ثغرة، وليست تأكيداً تلقائياً، ويجب مراجعة الدليل يدوياً."
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet("background:#fff3cd; color:#664d03; padding:12px; border-radius:6px")
+        layout.addWidget(warning)
+        details = QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setPlainText(
+            f"الحالة: مرشح (غير مؤكد)\n"
+            f"القاعدة: {result.rule_id}@{result.rule_version}\n"
+            f"العنوان: {result.title}\n"
+            f"الثقة الإرشادية: {result.confidence:.2f}\n"
+            f"المعرف: {result.id}\n"
+            f"الأدلة المحددة: {', '.join(result.evidence_ids)}\n\n"
+            f"التفاصيل:\n{result.detail}\n\n"
+            f"SHA-256 للنتيجة: {result.result_sha256}"
+        )
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def _save_sqlite_backup(self) -> None:
+        archive_path, _ = QFileDialog.getSaveFileName(
+            self, "حفظ نسخة SQLite", str(self.data_dir / "nubl-backup.zip"), "ZIP files (*.zip);;All files (*)"
+        )
+        if not archive_path:
+            return
+        answer = QMessageBox.warning(
+            self,
+            "تحذير قبل حفظ النسخة",
+            "ستُحفظ نسخة SQLite محلية غير مشفرة. ملفات الأدلة خارج قاعدة البيانات غير مشمولة في هذه النسخة، "
+            "ولا توجد استعادة تلقائية أو استعادة لقاعدة مفتوحة من هذا الحوار. تابع؟",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            archive = create_backup(self.db, archive_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "تعذر حفظ النسخة", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "تم حفظ نسخة SQLite",
+            f"حُفظت النسخة محلياً هنا:\n{archive}\n\n"
+            "تنبيه: ملفات الأدلة غير مشمولة، والنسخة غير مشفرة.",
+        )
 
     def _emergency_stop(self) -> None:
         count = self.jobs.emergency_stop()
