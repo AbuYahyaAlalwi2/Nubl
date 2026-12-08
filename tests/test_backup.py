@@ -183,3 +183,52 @@ def test_backup_refuses_connection_with_open_transaction(tmp_path: Path) -> None
         assert not (tmp_path / "backup.zip").exists()
     finally:
         connection.close()
+
+
+def test_backup_closes_owned_source_and_temporary_connections(tmp_path: Path, monkeypatch) -> None:
+    import nubl.core.backup as backup_module
+
+    source = tmp_path / "source.sqlite3"
+    archive = tmp_path / "backup.zip"
+    make_db(source)
+    real_connect = backup_module.sqlite3.connect
+    connections = []
+
+    def tracking_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(backup_module.sqlite3, "connect", tracking_connect)
+    create_backup(source, archive)
+
+    assert len(connections) == 2
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+    assert not list(tmp_path.glob(".nubl-backup-*.sqlite3"))
+
+
+def test_restore_closes_temporary_connection_before_cleanup(tmp_path: Path, monkeypatch) -> None:
+    import nubl.core.backup as backup_module
+
+    source = tmp_path / "source.sqlite3"
+    archive = tmp_path / "backup.zip"
+    destination = tmp_path / "restored.sqlite3"
+    make_db(source)
+    create_backup(source, archive)
+    real_connect = backup_module.sqlite3.connect
+    connections = []
+
+    def tracking_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connections.append(connection)
+        return connection
+
+    monkeypatch.setattr(backup_module.sqlite3, "connect", tracking_connect)
+    restore_backup(archive, destination)
+
+    assert len(connections) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        connections[0].execute("SELECT 1")
+    assert not list(tmp_path.glob(".nubl-restore-*.sqlite3"))

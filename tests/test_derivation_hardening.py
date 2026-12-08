@@ -33,6 +33,12 @@ class DerivationHardeningTests(unittest.TestCase):
     def add(self, content: bytes):
         return self.store.save(content, kind="fixture", tool_name="test", tool_version="1")
 
+    @staticmethod
+    def _make_writable(path: Path) -> None:
+        """Allow the test to replace a POSIX read-only published object."""
+        if os.name == "nt":
+            path.chmod(0o600)
+
     def test_evidence_count_limit_is_rejected(self):
         ids = [self.add(f"evidence-{i}".encode())["id"] for i in range(MAX_EVIDENCE_COUNT + 1)]
         with self.assertRaises(DerivationError):
@@ -74,6 +80,7 @@ class DerivationHardeningTests(unittest.TestCase):
         path = Path(item["file_path"])
         target = path.with_name("target.bin")
         target.write_bytes(path.read_bytes())
+        self._make_writable(path)
         path.unlink()
         try:
             path.symlink_to(target)

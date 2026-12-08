@@ -26,6 +26,12 @@ class EvidenceHardeningTests(unittest.TestCase):
     def _save(self, store: EvidenceStore, content: bytes) -> dict:
         return store.save(content, kind="note", tool_name="test", tool_version="1")
 
+    @staticmethod
+    def _make_writable(path: Path) -> None:
+        """Allow the test to replace a POSIX read-only published object."""
+        if os.name == "nt":
+            path.chmod(0o600)
+
     def test_concurrent_same_digest_never_publishes_partial_content(self) -> None:
         content = b"immutable evidence" * 1024
         stores = [EvidenceStore(self.root / "evidence", Database(self.root / f"db-{i}.sqlite3")) for i in range(2)]
@@ -78,6 +84,15 @@ class EvidenceHardeningTests(unittest.TestCase):
         self.assertEqual(list(folder.glob(".*.tmp")), [])
         self.assertFalse((folder / f"{digest}.bin").exists())
 
+    def test_temporary_cleanup_removes_read_only_staging_file(self) -> None:
+        staging = self.root / "evidence" / ".staging.tmp"
+        staging.write_bytes(b"partial")
+        staging.chmod(0o400)
+
+        EvidenceStore._cleanup_temporary(staging)
+
+        self.assertFalse(staging.exists())
+
     def test_symlinked_storage_subdirectory_is_rejected(self) -> None:
         outside = self.root / "outside"
         outside.mkdir()
@@ -103,6 +118,7 @@ class EvidenceHardeningTests(unittest.TestCase):
         outside = self.root / "outside.bin"
         outside.write_bytes(content)
         stored = Path(item["file_path"])
+        self._make_writable(stored)
         stored.unlink()
         try:
             stored.symlink_to(outside)
