@@ -23,6 +23,7 @@ from nubl.core.backup import create_backup
 from nubl.core.feedback_outcomes import FeedbackOutcomeError, FeedbackOutcomeStore, OUTCOMES
 from nubl.core.finding_promotion import FindingPromotionService, PromotionError
 from nubl.core.jobs import JobManager
+from nubl.core.parser_lab import DifferentialReport, run_differential
 from nubl.core.policy_diff import compare_policy_texts
 from nubl.core.policies import extract_scope_candidates
 from nubl.core.report_export import ReportExportError, build_local_report
@@ -86,6 +87,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._evidence(), "الأدلة")
         tabs.addTab(self._feedback_outcomes(), "نتائج التقارير")
         tabs.addTab(self._security(), "الأمان والإعدادات")
+        tabs.addTab(self._parser_lab(), "مختبر اختلاف المحللات")
         self.setCentralWidget(tabs)
         self._resource_thread: threading.Thread | None = None
         self._resource_state: _ResourceState | None = None
@@ -440,6 +442,85 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel(f"مجلد البيانات: {self.data_dir}"))
         layout.addStretch(1)
         return page
+
+    def _parser_lab(self) -> QWidget:
+        """Build the offline parser comparison UI from fixed synthetic cases only."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        heading = QLabel("مختبر اختلاف المحللات — حالات اصطناعية محلية")
+        heading.setStyleSheet("font-size: 18px; font-weight: 600; padding: 8px")
+        layout.addWidget(heading)
+
+        notice = QLabel(
+            "هذا فحص حتمي بلا شبكة وبلا قراءة ملفات: الحالات bytes ثابتة داخل التطبيق، "
+            "ولا تُفحص أهداف حية. اختلاف parser يعني اختلافاً في التفسير فقط، "
+            "وليس إثبات ثغرة ولا تصريحاً قانونياً أو إذناً بالفحص. "
+            "لا تُحفظ المواد الأصلية؛ التقرير يحتفظ بنتائج مختصرة وبصمات SHA-256 فقط."
+        )
+        notice.setObjectName("parserLabSafetyNotice")
+        notice.setWordWrap(True)
+        notice.setStyleSheet("background:#fff3cd; color:#664d03; padding:12px")
+        layout.addWidget(notice)
+
+        self.parser_lab_run_button = QPushButton("تشغيل الحالات الاصطناعية")
+        self.parser_lab_run_button.setObjectName("parserLabRunButton")
+        self.parser_lab_run_button.clicked.connect(self._run_parser_lab)
+        layout.addWidget(self.parser_lab_run_button)
+
+        self.parser_lab_summary = QLabel("لم يُشغّل المختبر بعد.")
+        self.parser_lab_summary.setObjectName("parserLabSummary")
+        self.parser_lab_summary.setWordWrap(True)
+        layout.addWidget(self.parser_lab_summary)
+
+        self.parser_lab_table = QTableWidget(0, 5)
+        self.parser_lab_table.setObjectName("parserLabResultsTable")
+        self.parser_lab_table.setHorizontalHeaderLabels(
+            ["الحالة", "المعرّف", "المحلل الصارم", "المحلل المتسامح", "التفسير"]
+        )
+        self.parser_lab_table.horizontalHeader().setStretchLastSection(True)
+        self.parser_lab_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.parser_lab_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        layout.addWidget(self.parser_lab_table, 1)
+        return page
+
+    @staticmethod
+    def _parser_lab_fixtures() -> tuple[tuple[str, bytes], ...]:
+        """Return the complete fixture set; never load input from outside the process."""
+        return (
+            ("سجل-صحيح", b"alpha=one\nbeta=two\n"),
+            ("مسافات", b" key = value \n"),
+            ("مفتاح-مكرر", b"mode=first\nmode=last\n"),
+            ("UTF8-غير-صالح", b"name=ok\xff\n"),
+            ("فاصل-مفقود", b"not-a-record\n"),
+        )
+
+    @staticmethod
+    def _parser_outcome_text(outcome) -> str:
+        if not outcome.accepted:
+            return f"مرفوض: {outcome.error}"
+        return "مقبول: " + ", ".join(f"{key}={value}" for key, value in outcome.records)
+
+    def _run_parser_lab(self) -> DifferentialReport:
+        """Run only in-memory fixtures and render no original payload material."""
+        report = run_differential(self._parser_lab_fixtures())
+        self.parser_lab_table.setRowCount(report.total)
+        for row, case in enumerate(report.cases):
+            values = (
+                "مختلف" if case.status == "disputed" else "متفق",
+                case.case_id,
+                self._parser_outcome_text(case.left),
+                self._parser_outcome_text(case.right),
+                "اختلاف تفسير فقط — ليس إثبات ثغرة أو تصريحاً"
+                if case.status == "disputed"
+                else "نتيجة متكافئة",
+            )
+            for column, value in enumerate(values):
+                self.parser_lab_table.setItem(row, column, QTableWidgetItem(value))
+        self.parser_lab_summary.setText(
+            f"اكتمل الفحص المحلي: {report.total} حالات، "
+            f"{report.disputed} حالة اختلاف. لا توجد أهداف حية ولا مواد أصلية محفوظة."
+        )
+        return report
 
     def _feedback_outcomes(self) -> QWidget:
         page = QWidget()
