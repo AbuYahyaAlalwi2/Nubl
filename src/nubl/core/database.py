@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -12,6 +13,66 @@ from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 from .hosts import normalize_scope_pattern
+from .scope_errors import ScopeDenied
+
+
+_CAPABILITY_CATEGORIES = {"passive", "active-safe", "intrusive", "state-changing"}
+
+
+def _validate_capability_input(data: dict[str, Any]) -> None:
+    """Validate all persisted capability fields before opening a transaction."""
+    if not isinstance(data, dict):
+        raise ValueError("بيانات التصريح غير صالحة")
+    required = {"id", "program_id", "allowed_hosts", "allowed_actions", "category",
+                "starts_at", "expires_at", "max_rps", "max_concurrency", "source_url"}
+    if not required.issubset(data):
+        raise ValueError("بيانات التصريح ناقصة")
+    if not isinstance(data["id"], str) or not data["id"].strip() or len(data["id"]) > 200:
+        raise ValueError("معرّف التصريح غير صالح")
+    if not isinstance(data["program_id"], int) or isinstance(data["program_id"], bool) or data["program_id"] < 1:
+        raise ValueError("معرّف البرنامج غير صالح")
+    for field in ("allowed_hosts", "excluded_hosts"):
+        values = data.get(field, [])
+        if not isinstance(values, list) or (field == "allowed_hosts" and not values):
+            raise ValueError("قائمة المضيفين غير صالحة")
+        if any(not isinstance(value, str) or not value.strip() for value in values):
+            raise ValueError("قائمة المضيفين غير صالحة")
+        for value in values:
+            try:
+                normalize_scope_pattern(value)
+            except ScopeDenied as exc:
+                raise ValueError("قائمة المضيفين غير صالحة") from exc
+    actions = data["allowed_actions"]
+    if not isinstance(actions, list) or not actions or any(not isinstance(a, str) or not a.strip() for a in actions):
+        raise ValueError("قائمة الإجراءات غير صالحة")
+    if not isinstance(data["category"], str) or data["category"] not in _CAPABILITY_CATEGORIES:
+        raise ValueError("فئة التصريح غير معروفة")
+    if data.get("status", "active") not in {"active", "revoked"}:
+        raise ValueError("حالة التصريح غير صالحة")
+    approved = data.get("approved", False)
+    if type(approved) not in (bool, int) or (isinstance(approved, int) and approved not in (0, 1)):
+        raise ValueError("حالة اعتماد التصريح غير صالحة")
+    parsed_times = []
+    for field in ("starts_at", "expires_at"):
+        value = data[field]
+        if not isinstance(value, str):
+            raise ValueError("الفترة الزمنية غير صالحة")
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("يجب أن تتضمن الفترة منطقة زمنية")
+        parsed_times.append(parsed)
+    if parsed_times[0] >= parsed_times[1]:
+        raise ValueError("الفترة الزمنية غير صالحة")
+    if not isinstance(data["max_rps"], (int, float)) or isinstance(data["max_rps"], bool) or not math.isfinite(data["max_rps"]) or data["max_rps"] <= 0:
+        raise ValueError("حد معدل الطلبات غير صالح")
+    if not isinstance(data["max_concurrency"], int) or isinstance(data["max_concurrency"], bool) or data["max_concurrency"] < 1:
+        raise ValueError("حد التوازي غير صالح")
+    source = data["source_url"]
+    parsed_source = urlsplit(source) if isinstance(source, str) else None
+    if (parsed_source is None or parsed_source.scheme.lower() not in {"http", "https"}
+            or not parsed_source.hostname or parsed_source.username or parsed_source.password
+            or parsed_source.query or parsed_source.fragment):
+        raise ValueError("مصدر التصريح يجب أن يكون رابطاً مرجعياً HTTP أو HTTPS بلا أسرار")
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -308,6 +369,7 @@ class Database:
             return True
 
     def create_capability(self, data: dict[str, Any]) -> None:
+        _validate_capability_input(data)
         with self.transaction() as conn:
             conn.execute(
                 """INSERT INTO capabilities
@@ -327,6 +389,40 @@ class Database:
                  "category": data["category"]}, sort_keys=True), utc_now()),
             )
 
+    def list_capabilities(self, program_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if program_id is None:
+                rows = self._conn.execute("SELECT * FROM capabilities ORDER BY created_at DESC, id").fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM capabilities WHERE program_id=? ORDER BY created_at DESC, id", (program_id,)).fetchall()
+            items = []
+            for row in rows:
+                item = dict(row)
+                item["allowed_hosts"] = json.loads(item.pop("allowed_hosts_json"))
+                item["excluded_hosts"] = json.loads(item.pop("excluded_hosts_json", "[]"))
+                item["allowed_actions"] = json.loads(item.pop("allowed_actions_json"))
+                items.append(item)
+            return items
+
+    def approve_capability(self, capability_id: str) -> bool:
+        """Approve only a valid, active, currently unapproved capability."""
+        with self.transaction() as conn:
+            row = conn.execute("SELECT * FROM capabilities WHERE id=? AND status='active'", (capability_id,)).fetchone()
+            if row is None or row["approved"]:
+                return False
+            data = dict(row)
+            data["allowed_hosts"] = json.loads(data.pop("allowed_hosts_json"))
+            data["excluded_hosts"] = json.loads(data.pop("excluded_hosts_json", "[]"))
+            data["allowed_actions"] = json.loads(data.pop("allowed_actions_json"))
+            _validate_capability_input(data)
+            approved_at = utc_now()
+            cur = conn.execute("UPDATE capabilities SET approved=1, approved_at=? WHERE id=? AND status='active' AND approved=0", (approved_at, capability_id))
+            if not cur.rowcount:
+                return False
+            conn.execute("INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
+                         ("capability.approved", capability_id, "{}", approved_at))
+            return True
+
     def get_capability(self, capability_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM capabilities WHERE id=?", (capability_id,)).fetchone()
@@ -339,6 +435,7 @@ class Database:
             return result
 
     def revoke_capability(self, capability_id: str) -> bool:
+        """Record a local experimental revocation; it never stops running jobs."""
         with self.transaction() as conn:
             cur = conn.execute("UPDATE capabilities SET status='revoked', revoked_at=? WHERE id=? AND status='active'",
                                (utc_now(), capability_id))
