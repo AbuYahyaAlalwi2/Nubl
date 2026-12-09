@@ -4,6 +4,7 @@ import os
 from ctypes import wintypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -91,6 +92,37 @@ def test_windows_process_collection_uses_system_apis_and_numeric_values():
          patch.object(resources.ctypes, "WinDLL", side_effect=load_library, create=True):
         result = resources._windows_processes(1)
     assert result == [resources.ProcessInfo(42, "good.exe", 2 * 1024 * 1024)]
+
+
+def test_windows_memory_uses_ctypes_uint64_when_wintypes_lacks_ulonglong():
+    class FakeFunction:
+        argtypes = None
+        restype = None
+
+        def __call__(self, status_pointer):
+            status = status_pointer._obj
+            status.ullTotalPhys = 8 * 1024 * 1024 * 1024
+            status.ullAvailPhys = 3 * 1024 * 1024 * 1024
+            return 1
+
+    global_memory_status = FakeFunction()
+    kernel32 = SimpleNamespace(GlobalMemoryStatusEx=global_memory_status)
+    had_ulonglong = hasattr(wintypes, "ULONGLONG")
+    original_ulonglong = getattr(wintypes, "ULONGLONG", None)
+    try:
+        if had_ulonglong:
+            del wintypes.ULONGLONG
+        with patch.object(resources.ctypes, "windll", SimpleNamespace(kernel32=kernel32), create=True):
+            result = resources._windows_memory()
+    finally:
+        if had_ulonglong:
+            wintypes.ULONGLONG = original_ulonglong
+
+    assert result == resources.MemoryStats(
+        total_bytes=8 * 1024 * 1024 * 1024,
+        available_bytes=3 * 1024 * 1024 * 1024,
+        used_bytes=5 * 1024 * 1024 * 1024,
+    )
 
 
 def test_windows_process_collection_binds_memory_api_and_skips_failed_query():
