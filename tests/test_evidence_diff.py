@@ -137,8 +137,9 @@ def test_real_database_rows_compare_nullable_and_nested_metadata(tmp_path) -> No
     database.insert_evidence(record("sql-2", "host", "two", metadata={"v": True, "nested": [None]}))
 
     rows = database.list_evidence()
-    expected = [dict(rows[0]), dict(rows[1])]
-    expected[1]["metadata"] = {"v": False, "nested": [None]}
+    expected_by_id = {row["id"]: dict(row) for row in rows}
+    expected_by_id["sql-2"]["metadata"] = {"v": False, "nested": [None]}
+    expected = list(expected_by_id.values())
     result = diff_evidence(rows, expected)
 
     assert [change.key for change in result.changed] == [("sql-2",)]
