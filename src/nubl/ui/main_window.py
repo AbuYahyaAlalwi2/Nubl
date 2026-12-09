@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
     QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
@@ -18,6 +18,28 @@ from nubl.core.backup import create_backup
 from nubl.core.jobs import JobManager
 from nubl.core.policy_diff import compare_policy_texts
 from nubl.core.policies import extract_scope_candidates
+from nubl.core.system_resources import ResourceSnapshot, collect_snapshot
+
+
+_ORPHANED_RESOURCE_POOLS: list[QThreadPool] = []
+
+
+class _ResourceSignals(QObject):
+    finished = Signal(object)
+
+
+class _ResourceTask(QRunnable):
+    def __init__(self, limit: int):
+        super().__init__()
+        self.limit = limit
+        self.signals = _ResourceSignals()
+
+    def run(self) -> None:
+        try:
+            snapshot = collect_snapshot(limit=self.limit)
+        except Exception as exc:  # defensive boundary for optional OS APIs
+            snapshot = exc
+        self.signals.finished.emit(snapshot)
 
 
 class MainWindow(QMainWindow):
@@ -39,6 +61,16 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._evidence(), "الأدلة")
         tabs.addTab(self._security(), "الأمان والإعدادات")
         self.setCentralWidget(tabs)
+        # Do not parent the pool to the window: a resource probe may outlive a
+        # bounded close wait, and QThreadPool destruction waits for its worker.
+        self._resource_pool = QThreadPool()
+        self._resource_task_running = False
+        self._resource_closed = False
+        self._resource_timer = QTimer(self)
+        self._resource_timer.setInterval(2000)
+        self._resource_timer.timeout.connect(self._refresh_resources)
+        self._resource_timer.start()
+        self._refresh_resources()
         self.statusBar().showMessage(f"بيانات محلية فقط — {data_dir}")
 
     def _dashboard(self) -> QWidget:
@@ -59,11 +91,69 @@ class MainWindow(QMainWindow):
         warning.setWordWrap(True)
         warning.setStyleSheet("background:#fff3cd; color:#664d03; padding:14px; border-radius:6px")
         layout.addWidget(warning)
+        resource_heading = QLabel("استهلاك الجهاز والعمليات (قراءة محلية فقط)")
+        resource_heading.setStyleSheet("font-size: 16px; font-weight: 600; padding-top: 10px")
+        layout.addWidget(resource_heading)
+        self.resource_memory_label = QLabel("RAM: جارٍ القياس…")
+        self.resource_memory_label.setWordWrap(True)
+        layout.addWidget(self.resource_memory_label)
+        self.resource_warning_label = QLabel("")
+        self.resource_warning_label.setWordWrap(True)
+        self.resource_warning_label.setStyleSheet("color:#664d03; background:#fff3cd; padding:6px")
+        layout.addWidget(self.resource_warning_label)
+        self.resource_process_table = QTableWidget(0, 3)
+        self.resource_process_table.setHorizontalHeaderLabels(["PID", "العملية", "RAM"])
+        self.resource_process_table.horizontalHeader().setStretchLastSection(True)
+        self.resource_process_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.resource_process_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        layout.addWidget(self.resource_process_table, 1)
+        refresh_resources = QPushButton("تحديث قياس الموارد")
+        refresh_resources.clicked.connect(self._refresh_resources)
+        layout.addWidget(refresh_resources)
         stop = QPushButton("إيقاف طارئ للمهام")
         stop.clicked.connect(self._emergency_stop)
         layout.addWidget(stop)
         layout.addStretch(1)
         return page
+
+    def _refresh_resources(self) -> None:
+        """Refresh metrics in a worker; a slow OS API must not block the UI thread."""
+        if not hasattr(self, "resource_process_table"):
+            return
+        if self._resource_task_running or self._resource_closed:
+            return
+        self._resource_task_running = True
+        task = _ResourceTask(50)
+        self._resource_task = task
+        task.signals.finished.connect(self._apply_resource_snapshot)
+        self._resource_pool.start(task)
+
+    def _apply_resource_snapshot(self, result: object) -> None:
+        self._resource_task_running = False
+        if self._resource_closed or not hasattr(self, "resource_process_table"):
+            return
+        if isinstance(result, Exception):
+            exc = result
+            self.resource_memory_label.setText("RAM: تعذر القياس")
+            self.resource_warning_label.setText(f"تعذر قياس الموارد محلياً: {type(exc).__name__}")
+            self.resource_process_table.setRowCount(0)
+            return
+        snapshot: ResourceSnapshot = result
+        if snapshot.memory:
+            memory = snapshot.memory
+            self.resource_memory_label.setText(
+                f"RAM: {memory.used_percent:.1f}% مستخدمة — "
+                f"{memory.used_bytes / 1024**3:.2f} من {memory.total_bytes / 1024**3:.2f} GiB "
+                f"(المتاح {memory.available_bytes / 1024**3:.2f} GiB) — {snapshot.backend}"
+            )
+        else:
+            self.resource_memory_label.setText(f"RAM: غير متاحة — {snapshot.backend}")
+        self.resource_warning_label.setText(snapshot.warning or "")
+        self.resource_process_table.setRowCount(len(snapshot.processes))
+        for row, process in enumerate(snapshot.processes):
+            values = (process.pid, process.name, f"{process.rss_bytes / 1024**2:.1f} MiB")
+            for col, value in enumerate(values):
+                self.resource_process_table.setItem(row, col, QTableWidgetItem(str(value)))
 
     def _programs(self) -> QWidget:
         page = QWidget()
@@ -529,6 +619,19 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "الإيقاف الطارئ", f"تم إرسال إشارة الإيقاف إلى {count} مهمة.")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._resource_closed = True
+        self._resource_timer.stop()
+        task = getattr(self, "_resource_task", None)
+        if task is not None:
+            try:
+                task.signals.finished.disconnect(self._apply_resource_snapshot)
+            except (RuntimeError, TypeError):
+                pass
+        pool = self._resource_pool
+        if not pool.waitForDone(250):
+            # Keep the pool alive until its non-terminable worker returns. It
+            # has no window parent, and its result signal is disconnected.
+            _ORPHANED_RESOURCE_POOLS.append(pool)
         self.jobs.close()
         self.db.close()
         event.accept()
