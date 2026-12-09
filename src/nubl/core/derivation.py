@@ -220,6 +220,14 @@ class DerivationEngine:
                rule_version: str = RULE_VERSION) -> DerivationResult:
         if (rule_id, rule_version) != (RULE_ID, RULE_VERSION):
             raise DerivationError("قاعدة الاشتقاق غير مدعومة أو إصدارها غير معروف")
+        values = self._derive_values(evidence_ids, rule_id, rule_version)
+        with self.database.transaction() as conn:
+            return self._persist_values(conn, rule_id, rule_version, values)
+
+    def _derive_values(self, evidence_ids: list[str] | tuple[str, ...],
+                       rule_id: str, rule_version: str) -> tuple[
+            list[dict[str, Any]], tuple[str, ...], tuple[str, ...], str, str, float, str]:
+        """Compute a candidate without changing SQLite state."""
         records, contents = self._load_verified(list(evidence_ids))
         ids = tuple(item["id"] for item in records)
         hashes = tuple(item["sha256"] for item in records)
@@ -254,24 +262,29 @@ class DerivationEngine:
             "status": "candidate", "confirmed": False,
         }
         result_hash = hashlib.sha256(self._canonical(payload).encode("utf-8")).hexdigest()
+        return records, ids, hashes, title, detail, confidence, result_hash
+
+    @staticmethod
+    def _persist_values(conn: Any, rule_id: str, rule_version: str,
+                        values: tuple[list[dict[str, Any]], tuple[str, ...], tuple[str, ...], str, str, float, str]) -> DerivationResult:
+        records, ids, hashes, title, detail, confidence, result_hash = values
         result_id = str(uuid.uuid4())
         created_at = utc_now()
-        with self.database.transaction() as conn:
-            conn.execute(
-                """INSERT INTO derivation_results
-                (id,rule_id,rule_version,status,confirmed,title,detail,confidence,evidence_ids_json,
-                 evidence_hashes_json,result_sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (result_id, rule_id, rule_version, "candidate", 0, title, detail, confidence,
-                 json.dumps(ids), json.dumps(hashes), result_hash, created_at),
-            )
-            conn.executemany(
-                "INSERT INTO derivation_result_evidence(result_id,evidence_id,evidence_sha256) VALUES(?,?,?)",
-                [(result_id, item["id"], item["sha256"]) for item in records],
-            )
-            conn.execute(
-                "INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
-                ("derivation.created", result_id, self._canonical({"rule": RULE_KEY, "evidence_ids": list(ids)}), created_at),
-            )
+        conn.execute(
+            """INSERT INTO derivation_results
+            (id,rule_id,rule_version,status,confirmed,title,detail,confidence,evidence_ids_json,
+             evidence_hashes_json,result_sha256,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (result_id, rule_id, rule_version, "candidate", 0, title, detail, confidence,
+             json.dumps(ids), json.dumps(hashes), result_hash, created_at),
+        )
+        conn.executemany(
+            "INSERT INTO derivation_result_evidence(result_id,evidence_id,evidence_sha256) VALUES(?,?,?)",
+            [(result_id, item["id"], item["sha256"]) for item in records],
+        )
+        conn.execute(
+            "INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
+            ("derivation.created", result_id, DerivationEngine._canonical({"rule": RULE_KEY, "evidence_ids": list(ids)}), created_at),
+        )
         return DerivationResult(result_id, rule_id, rule_version, "candidate", False, title, detail,
                                 confidence, ids, hashes, result_hash, created_at)
 
@@ -284,10 +297,16 @@ class DerivationEngine:
         original = self.get_result(result_id)
         if original is None:
             raise DerivationError(f"النتيجة غير موجودة: {result_id}")
-        replayed = self.derive(list(original.evidence_ids), rule_id=original.rule_id, rule_version=original.rule_version)
-        if replayed.result_sha256 != original.result_sha256:
+        if (original.rule_id, original.rule_version) != (RULE_ID, RULE_VERSION):
+            raise DerivationError("قاعدة الاشتقاق غير مدعومة أو إصدارها غير معروف")
+        values = self._derive_values(list(original.evidence_ids), original.rule_id, original.rule_version)
+        if values[-1] != original.result_sha256:
             raise DerivationError("إعادة الاشتقاق غير حتمية")
-        return replayed
+        # Compare before opening the write transaction: a failed replay must not
+        # create either a result row or its audit entry.  The helper only writes
+        # through this already-open transaction, avoiding nested BEGIN calls.
+        with self.database.transaction() as conn:
+            return self._persist_values(conn, original.rule_id, original.rule_version, values)
 
     def list_results(self) -> list[DerivationResult]:
         with self.database._lock:
