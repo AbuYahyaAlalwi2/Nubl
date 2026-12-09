@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = "LicenseRef-Proprietary"
 license-files = ["LICENSE"]
-dependencies = ["PySide6>=6.6,<7", "requests>=2.32,<3"]
+dependencies = ["PySide6>=6.6,<6.13", "requests>=2.32,<3"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9", "tomli>=2; python_version < '3.11'"]
