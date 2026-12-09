@@ -101,6 +101,69 @@ class JobLifecycleHardeningTests(unittest.TestCase):
         finally:
             manager.close()
 
+    def test_submit_failure_during_emergency_counts_persisted_failure(self):
+        manager = JobManager(self.db, max_workers=1)
+        try:
+            def rejected_submit(*args, **kwargs):
+                manager.emergency_stop()
+                raise RuntimeError("executor closed")
+
+            with patch.object(manager._executor, "submit", side_effect=rejected_submit):
+                with self.assertRaisesRegex(RuntimeError, "executor closed"):
+                    manager.start_local("unscheduled-during-stop", lambda cancel: None)
+
+            snapshot = manager.status_snapshot()
+            self.assertEqual(snapshot["emergency_total"], 1)
+            self.assertEqual(snapshot["active_count"], 0)
+            self.assertEqual(snapshot["emergency_finished"], 1)
+            self.assertEqual(snapshot["emergency_failed"], 0)
+            self.assertEqual(self.db.list_runs()[0]["status"], "failed")
+            manager.reset_emergency_stop()
+        finally:
+            manager.close()
+
+    def test_submit_failure_during_emergency_does_not_hide_finish_failure(self):
+        manager = JobManager(self.db, max_workers=1)
+        try:
+            def rejected_submit(*args, **kwargs):
+                manager.emergency_stop()
+                raise RuntimeError("executor closed")
+
+            with patch.object(manager._executor, "submit", side_effect=rejected_submit), \
+                    patch.object(self.db, "finish_run", side_effect=RuntimeError("audit finish down")):
+                with self.assertRaisesRegex(RuntimeError, "audit finish down"):
+                    manager.start_local("unscheduled-finish-fails", lambda cancel: None)
+
+            snapshot = manager.status_snapshot()
+            self.assertEqual(snapshot["emergency_total"], 1)
+            self.assertEqual(snapshot["emergency_finished"], 0)
+            self.assertEqual(snapshot["emergency_failed"], 1)
+            with self.assertRaisesRegex(RuntimeError, "فشل حفظ الحالة"):
+                manager.reset_emergency_stop()
+        finally:
+            manager.close()
+
+    def test_create_failure_after_emergency_is_reported_as_failed_request(self):
+        manager = JobManager(self.db, max_workers=1)
+        try:
+            def rejected_create(*args, **kwargs):
+                manager.emergency_stop()
+                raise RuntimeError("audit create down")
+
+            with patch.object(self.db, "create_run", side_effect=rejected_create):
+                with self.assertRaisesRegex(RuntimeError, "audit create down"):
+                    manager.start_local("create-fails-during-stop", lambda cancel: None)
+
+            snapshot = manager.status_snapshot()
+            self.assertEqual(snapshot["emergency_total"], 1)
+            self.assertEqual(snapshot["active_count"], 0)
+            self.assertEqual(snapshot["emergency_finished"], 0)
+            self.assertEqual(snapshot["emergency_failed"], 1)
+            with self.assertRaisesRegex(RuntimeError, "فشل حفظ الحالة"):
+                manager.reset_emergency_stop()
+        finally:
+            manager.close()
+
     def test_finish_run_failure_still_releases_future_and_token(self):
         manager = JobManager(self.db, max_workers=1)
         finished = threading.Event()
@@ -131,6 +194,40 @@ class JobLifecycleHardeningTests(unittest.TestCase):
             self.assertEqual(self.db.list_runs()[0]["status"], "running")
             self.db.finish_run = original_finish
         finally:
+            manager.close()
+
+    def test_emergency_stop_racing_after_finish_persisted_counts_captured_run(self):
+        manager = JobManager(self.db, max_workers=1)
+        persisted = threading.Event()
+        release_finish = threading.Event()
+        original_finish = self.db.finish_run
+        try:
+            def finish_then_pause(*args, **kwargs):
+                result = original_finish(*args, **kwargs)
+                persisted.set()
+                release_finish.wait(2)
+                return result
+
+            with patch.object(self.db, "finish_run", side_effect=finish_then_pause):
+                run_id = manager.start_local("finish-races-stop", lambda cancel: "done")
+                self.assertTrue(persisted.wait(2))
+                self.assertEqual(self.db.list_runs()[0]["status"], "completed")
+                self.assertEqual(manager.emergency_stop(), 1)
+                requested = manager.status_snapshot()
+                self.assertEqual(requested["emergency_total"], 1)
+                self.assertEqual(requested["emergency_finished"], 0)
+                release_finish.set()
+                deadline = time.time() + 2
+                while time.time() < deadline and manager.status_snapshot()["active_count"]:
+                    time.sleep(0.01)
+
+            snapshot = manager.status_snapshot()
+            self.assertEqual(snapshot["active_count"], 0)
+            self.assertEqual(snapshot["emergency_finished"], 1)
+            self.assertEqual(snapshot["emergency_failed"], 0)
+            self.assertNotIn(run_id, manager._finish_errors)
+        finally:
+            release_finish.set()
             manager.close()
 
     def test_instant_worker_does_not_leave_completed_future(self):
