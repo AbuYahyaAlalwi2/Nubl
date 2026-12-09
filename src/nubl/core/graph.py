@@ -16,6 +16,7 @@ import json
 import sqlite3
 import uuid
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 from .database import Database, utc_now
@@ -31,6 +32,38 @@ class GraphValidationError(GraphError):
 
 class CrossProgramLinkError(GraphError):
     """Raised when a link could leak information between programs."""
+
+
+@dataclass(frozen=True)
+class GraphPage:
+    """One live, bounded graph page.
+
+    The page is deliberately not a snapshot: ``total`` and ``items`` are
+    computed from the database at each call, so inserts/deletes between calls
+    may move rows between pages.  ``has_next`` is based on the requested page
+    size and does not require loading another page into Python.
+    """
+
+    items: list[dict[str, Any]]
+    total: int
+    page: int
+    page_size: int
+
+    @property
+    def page_count(self) -> int:
+        return max(1, (self.total + self.page_size - 1) // self.page_size)
+
+    @property
+    def has_previous(self) -> bool:
+        return self.page > 1
+
+    @property
+    def has_next(self) -> bool:
+        return self.page < self.page_count
+
+
+MAX_GRAPH_PAGE_SIZE = 1_000
+MAX_GRAPH_PAGE_NUMBER = 100_000
 
 
 _GRAPH_SCHEMA = """
@@ -263,10 +296,12 @@ class EvidenceGraph:
                 canonical_nodes.append((node_id, program_id, name, node_type, entity_type, entity_id,
                                         fingerprint, node["metadata_json"], node["created_at"]))
             link_keys: set[tuple[int, str, str, str]] = set()
+            link_ids: set[tuple[int, str]] = set()
             canonical_links: list[tuple[Any, ...]] = []
             for link in links:
                 try:
                     program_id = int(link["program_id"])
+                    link_id = _legacy_canonical_text(link["id"], "legacy link id", max_length=100)
                     source = _legacy_canonical_text(link["source_node_id"], "legacy source_node_id", max_length=100)
                     target = _legacy_canonical_text(link["target_node_id"], "legacy target_node_id", max_length=100)
                     relation = _legacy_canonical_text(link["relation"], "legacy relation", max_length=100)
@@ -275,10 +310,12 @@ class EvidenceGraph:
                     if source == target or (program_id, source) not in node_keys or (program_id, target) not in node_keys:
                         raise GraphValidationError("legacy link has missing, foreign, or self endpoint")
                     link_key = (program_id, source, target, relation)
-                    if link_key in link_keys:
+                    id_key = (program_id, link_id)
+                    if id_key in link_ids or link_key in link_keys:
                         raise GraphValidationError("legacy links conflict after canonicalization")
+                    link_ids.add(id_key)
                     link_keys.add(link_key)
-                    canonical_links.append((link["id"], program_id, source, target, relation,
+                    canonical_links.append((link_id, program_id, source, target, relation,
                                             link["metadata_json"], link["created_at"]))
                 except (GraphValidationError, CrossProgramLinkError):
                     raise
@@ -477,6 +514,39 @@ class EvidenceGraph:
             rows = self.database._conn.execute("SELECT * FROM graph_nodes WHERE program_id=? ORDER BY name COLLATE NOCASE, id", (program_id,)).fetchall()
             return [self._row(row) for row in rows if self._node_is_current(self.database._conn, row)]
 
+    @staticmethod
+    def _page_args(program_id: int, page: int, page_size: int) -> tuple[int, int, int]:
+        if not isinstance(program_id, int) or isinstance(program_id, bool) or program_id <= 0:
+            raise GraphValidationError("program_id must be a positive integer")
+        if not isinstance(page, int) or isinstance(page, bool) or not 1 <= page <= MAX_GRAPH_PAGE_NUMBER:
+            raise GraphValidationError(f"page must be an integer between 1 and {MAX_GRAPH_PAGE_NUMBER}")
+        if not isinstance(page_size, int) or isinstance(page_size, bool) or not 1 <= page_size <= MAX_GRAPH_PAGE_SIZE:
+            raise GraphValidationError(f"page_size must be an integer between 1 and {MAX_GRAPH_PAGE_SIZE}")
+        return program_id, page, (page - 1) * page_size
+
+    @staticmethod
+    def _page(total: int, items: list[dict[str, Any]], page: int, page_size: int) -> GraphPage:
+        return GraphPage(items=items, total=total, page=page, page_size=page_size)
+
+    def list_nodes_page(self, program_id: int, page: int = 1, page_size: int = 100) -> GraphPage:
+        """Return one live, bounded node page ordered by name and id."""
+        program_id, page, offset = self._page_args(program_id, page, page_size)
+        with self.database._lock:
+            conn = self.database._conn
+            total = conn.execute("SELECT COUNT(*) FROM graph_nodes WHERE program_id=?", (program_id,)).fetchone()[0]
+            rows = conn.execute(
+                "SELECT * FROM graph_nodes WHERE program_id=? ORDER BY name COLLATE NOCASE, id LIMIT ? OFFSET ?",
+                (program_id, page_size, offset),
+            ).fetchall()
+            items = []
+            for row in rows:
+                if self._node_is_current(conn, row):
+                    try:
+                        items.append(self._row(row))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+            return self._page(total, items, page, page_size)
+
     def add_link(self, program_id: int, source_node_id: str, target_node_id: str, relation: str, metadata: dict[str, Any] | None = None, *, link_id: str | None = None) -> dict[str, Any]:
         if not isinstance(program_id, int) or isinstance(program_id, bool) or program_id <= 0:
             raise GraphValidationError("program_id must be a positive integer")
@@ -517,6 +587,29 @@ class EvidenceGraph:
                     result.append(self._row(row))
             return result
 
+    def list_links_page(self, program_id: int, page: int = 1, page_size: int = 100) -> GraphPage:
+        """Return one live, bounded link page ordered by created_at and id."""
+        program_id, page, offset = self._page_args(program_id, page, page_size)
+        with self.database._lock:
+            conn = self.database._conn
+            total = conn.execute("SELECT COUNT(*) FROM graph_links WHERE program_id=?", (program_id,)).fetchone()[0]
+            rows = conn.execute(
+                "SELECT l.* FROM graph_links l WHERE l.program_id=? ORDER BY l.created_at, l.id LIMIT ? OFFSET ?",
+                (program_id, page_size, offset),
+            ).fetchall()
+            items = []
+            for row in rows:
+                endpoints = conn.execute(
+                    "SELECT * FROM graph_nodes WHERE program_id=? AND id IN (?,?)",
+                    (program_id, row["source_node_id"], row["target_node_id"]),
+                ).fetchall()
+                if len(endpoints) == 2 and all(self._node_is_current(conn, node) for node in endpoints):
+                    try:
+                        items.append(self._row(row))
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        continue
+            return self._page(total, items, page, page_size)
+
     def neighbors(self, program_id: int, node_id: str) -> list[dict[str, Any]]:
         with self.database._lock:
             anchor = self.database._conn.execute("SELECT * FROM graph_nodes WHERE program_id=? AND id=?", (program_id, node_id)).fetchone()
@@ -533,7 +626,43 @@ class EvidenceGraph:
                 result.append(item)
             return result
 
+    def neighbors_page(self, program_id: int, node_id: str, page: int = 1, page_size: int = 100) -> GraphPage:
+        """Return one live, bounded neighbor page scoped to the anchor program."""
+        program_id, page, offset = self._page_args(program_id, page, page_size)
+        node_id = _text(node_id, "node_id", max_length=100)
+        with self.database._lock:
+            conn = self.database._conn
+            anchor = conn.execute(
+                "SELECT * FROM graph_nodes WHERE program_id=? AND id=?", (program_id, node_id)
+            ).fetchone()
+            if anchor is None or not self._node_is_current(conn, anchor):
+                return self._page(0, [], page, page_size)
+            total = conn.execute(
+                "SELECT COUNT(*) FROM graph_links WHERE program_id=? AND (source_node_id=? OR target_node_id=?)",
+                (program_id, node_id, node_id),
+            ).fetchone()[0]
+            rows = conn.execute(
+                "SELECT n.*, l.relation, l.id AS link_id, l.metadata_json AS link_metadata_json "
+                "FROM graph_links l JOIN graph_nodes n ON n.program_id=l.program_id "
+                "AND n.id=CASE WHEN l.source_node_id=? THEN l.target_node_id ELSE l.source_node_id END "
+                "WHERE l.program_id=? AND (l.source_node_id=? OR l.target_node_id=?) "
+                "ORDER BY n.name COLLATE NOCASE, n.id, l.id LIMIT ? OFFSET ?",
+                (node_id, program_id, node_id, node_id, page_size, offset),
+            ).fetchall()
+            items = []
+            for row in rows:
+                if not self._node_is_current(conn, row):
+                    continue
+                try:
+                    item = dict(row)
+                    item["node_metadata"] = json.loads(item.pop("metadata_json"))
+                    item["metadata"] = json.loads(item.pop("link_metadata_json"))
+                    items.append(item)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+            return self._page(total, items, page, page_size)
+
 
 Graph = EvidenceGraph
 
-__all__ = ["EvidenceGraph", "Graph", "GraphError", "GraphValidationError", "CrossProgramLinkError"]
+__all__ = ["EvidenceGraph", "Graph", "GraphPage", "GraphError", "GraphValidationError", "CrossProgramLinkError"]
