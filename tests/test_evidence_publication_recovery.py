@@ -198,9 +198,8 @@ def test_windows_reparse_root_is_rejected_when_platform_exposes_it(tmp_path: Pat
     link = root / "junction with spaces"
     import subprocess
 
-    command = f'mklink /J "{link}" "{target}"'
     result = subprocess.run(
-        ["cmd", "/d", "/c", command],
+        ["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)],
         capture_output=True,
         text=True,
     )
