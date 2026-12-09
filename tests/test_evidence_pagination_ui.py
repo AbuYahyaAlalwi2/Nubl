@@ -44,6 +44,15 @@ def _finish_snapshot(window: MainWindow, app: QApplication) -> None:
     assert window._evidence_snapshot_thread is None
 
 
+def _finish_import(window: MainWindow, app: QApplication) -> None:
+    deadline = time.monotonic() + 3
+    while window._evidence_import_thread is not None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    app.processEvents()
+    assert window._evidence_import_thread is None
+
+
 def test_evidence_ui_pages_over_101_and_refreshes_after_data_change(tmp_path: Path) -> None:
     app = QApplication.instance() or QApplication([])
     window = MainWindow(tmp_path / "data")
@@ -426,11 +435,12 @@ def test_successful_import_invalidates_pending_snapshot_result(tmp_path: Path) -
             ), patch(
                 "nubl.ui.main_window.QFileDialog.getOpenFileName",
                 return_value=(str(evidence_file), ""),
-            ), patch(
-                "nubl.ui.main_window.QInputDialog.getText",
-                return_value=("local_note", True),
-            ), patch("nubl.ui.main_window.QMessageBox.information"):
-                window._import_evidence()
+                ), patch(
+                    "nubl.ui.main_window.QInputDialog.getText",
+                    return_value=("local_note", True),
+                ), patch("nubl.ui.main_window.QMessageBox.information"):
+                    window._import_evidence()
+                    _finish_import(window, app)
             assert window.evidence_catalog_snapshot is None
             release.set()
             _finish_snapshot(window, app)
