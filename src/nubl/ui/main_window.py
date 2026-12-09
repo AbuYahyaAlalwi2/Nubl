@@ -3,20 +3,22 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout,
-    QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+    QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
+    QPushButton, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from nubl.core.database import Database
 from nubl.core.derivation import DerivationEngine
 from nubl.core.evidence import EvidenceStore
 from nubl.core.backup import create_backup
+from nubl.core.feedback_outcomes import FeedbackOutcomeError, FeedbackOutcomeStore, OUTCOMES
 from nubl.core.jobs import JobManager
 from nubl.core.policy_diff import compare_policy_texts
 from nubl.core.policies import extract_scope_candidates
@@ -52,6 +54,16 @@ class MainWindow(QMainWindow):
         self.db = Database(data_dir / "nubl.sqlite3")
         self.evidence_store = EvidenceStore(data_dir / "evidence", self.db)
         self.derivation_engine = DerivationEngine(self.db, self.evidence_store)
+        # The feedback store owns only its append-only schema and transactions;
+        # findings remain the existing database records and are never duplicated.
+        # A legacy/incomplete feedback schema must not prevent the rest of the
+        # local application from starting; importantly, do not mutate it here.
+        self.feedback_store: FeedbackOutcomeStore | None = None
+        self._feedback_disabled_reason: str | None = None
+        try:
+            self.feedback_store = FeedbackOutcomeStore(self.db._conn)
+        except (FeedbackOutcomeError, sqlite3.DatabaseError) as exc:
+            self._feedback_disabled_reason = str(exc)
         self.jobs = JobManager(self.db)
         self.setWindowTitle("Nubl — مختبر أبحاث المكافآت")
         self.resize(1100, 850)
@@ -62,6 +74,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._programs(), "البرامج والنطاق")
         tabs.addTab(self._capabilities(), "التصاريح المحلية")
         tabs.addTab(self._evidence(), "الأدلة")
+        tabs.addTab(self._feedback_outcomes(), "نتائج التقارير")
         tabs.addTab(self._security(), "الأمان والإعدادات")
         self.setCentralWidget(tabs)
         # Do not parent the pool to the window: a resource probe may outlive a
@@ -407,6 +420,144 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel(f"مجلد البيانات: {self.data_dir}"))
         layout.addStretch(1)
         return page
+
+    def _feedback_outcomes(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        if self.feedback_store is None:
+            message = QLabel(
+                "سجل نتائج التقارير معطّل لأن مخططه المحلي غير مكتمل أو تعذر فتحه. "
+                "لم تُجرَ أي تغييرات على المخطط أو بيانات المستخدم. "
+                f"التفاصيل: {self._feedback_disabled_reason or 'خطأ قاعدة بيانات SQLite'}"
+            )
+            message.setWordWrap(True)
+            message.setStyleSheet("color:#664d03; background:#fff3cd; padding:14px")
+            layout.addWidget(message)
+            layout.addStretch(1)
+            return page
+        hint = QLabel(
+            "سجل تجريبي محلي لنتائج مراجعة التقارير. تُعرض السجلات الموجودة في findings، "
+            "وتُضاف كل نتيجة جديدة كسطر مستقل؛ لا يمكن تعديل أو حذف النتائج السابقة. "
+            "هذا الإجراء لا يؤكد التقرير ولا يغيّر حالة finding الأصلية."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.feedback_table = QTableWidget(0, 7)
+        self.feedback_table.setHorizontalHeaderLabels(
+            ["المعرّف", "العنوان", "حالة التقرير", "الثقة", "آخر نتيجة", "وقت التسجيل UTC", "الملاحظة"]
+        )
+        self.feedback_table.horizontalHeader().setStretchLastSection(True)
+        self.feedback_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.feedback_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.feedback_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.feedback_table, 1)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("النتيجة الجديدة:"))
+        self.feedback_outcome_combo = QComboBox()
+        outcome_labels = {
+            "pending": "بانتظار المراجعة", "accepted": "مقبول",
+            "duplicate": "مكرر", "invalid": "غير صالح",
+            "out_of_scope": "خارج النطاق", "informative": "للمعلومية",
+        }
+        for outcome in sorted(OUTCOMES):
+            self.feedback_outcome_combo.addItem(outcome_labels[outcome], outcome)
+        controls.addWidget(self.feedback_outcome_combo)
+        controls.addWidget(QLabel("ملاحظة:"))
+        self.feedback_note_edit = QPlainTextEdit()
+        self.feedback_note_edit.setPlaceholderText("ملاحظة اختيارية (حتى 2000 حرف)")
+        self.feedback_note_edit.setMaximumHeight(70)
+        controls.addWidget(self.feedback_note_edit, 1)
+        save = QPushButton("حفظ النتيجة")
+        save.clicked.connect(self._save_feedback_outcome)
+        controls.addWidget(save)
+        refresh = QPushButton("تحديث السجل")
+        refresh.clicked.connect(self._refresh_feedback_outcomes)
+        controls.addWidget(refresh)
+        layout.addLayout(controls)
+        self._refresh_feedback_outcomes(notify=False)
+        return page
+
+    def _feedback_findings(self) -> list[dict]:
+        """Read findings without opening a transaction owned by the feedback store."""
+        with self.db._lock:
+            rows = self.db._conn.execute(
+                "SELECT id, title, status, confidence FROM findings ORDER BY created_at DESC, id DESC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _refresh_feedback_outcomes(self, *, notify: bool = True) -> bool:
+        if not hasattr(self, "feedback_table") or self.feedback_store is None:
+            return False
+        try:
+            findings = self._feedback_findings()
+            rows = []
+            for finding in findings:
+                history = self.feedback_store.list_for_finding(finding["id"])
+                latest = history[-1] if history else None
+                try:
+                    confidence_value = float(finding["confidence"])
+                    confidence = (
+                        f"{confidence_value:.2f}"
+                        if math.isfinite(confidence_value)
+                        else "غير صالحة"
+                    )
+                except (TypeError, ValueError):
+                    confidence = "غير صالحة"
+                rows.append((
+                    finding["id"], finding["title"], finding["status"],
+                    confidence,
+                    latest["outcome"] if latest else "—",
+                    latest["recorded_at"] if latest else "—",
+                    latest["note"] if latest else "",
+                ))
+        except (FeedbackOutcomeError, sqlite3.DatabaseError) as exc:
+            self.feedback_table.setRowCount(0)
+            if notify:
+                QMessageBox.warning(
+                    self, "تعذر قراءة سجل النتائج",
+                    f"فشلت قراءة feedback من قاعدة البيانات: {exc}. لم تُعرض حالة نجاح.",
+                )
+            return False
+        self.feedback_table.setRowCount(len(rows))
+        for row, values in enumerate(rows):
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, values[0])
+                self.feedback_table.setItem(row, col, item)
+        return True
+
+    def _selected_feedback_finding_id(self) -> str | None:
+        row = self.feedback_table.currentRow()
+        item = self.feedback_table.item(row, 0) if row >= 0 else None
+        return str(item.data(Qt.ItemDataRole.UserRole)) if item else None
+
+    def _save_feedback_outcome(self) -> None:
+        finding_id = self._selected_feedback_finding_id()
+        if not finding_id:
+            QMessageBox.information(self, "اختر تقريراً", "حدد تقريراً موجوداً أولاً لتسجيل النتيجة.")
+            return
+        outcome = str(self.feedback_outcome_combo.currentData())
+        note = self.feedback_note_edit.toPlainText()
+        try:
+            self.feedback_store.record(finding_id, outcome, note=note)
+        except (FeedbackOutcomeError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, "تعذر حفظ النتيجة", str(exc))
+            return
+        # The write is committed before the subsequent read. If the read-back
+        # fails, do not retry implicitly: the outcome may already be present.
+        if not self._refresh_feedback_outcomes(notify=False):
+            QMessageBox.warning(
+                self,
+                "تم الحفظ لكن تعذر تحديث القائمة",
+                "تم تنفيذ حفظ النتيجة في قاعدة البيانات، لكن تعذر تحديث القائمة. "
+                "قد يكون الحفظ قد تم بالفعل؛ حدّث القائمة قبل محاولة إعادة الحفظ لتجنب التكرار.",
+            )
+            return
+        self.feedback_note_edit.clear()
+        QMessageBox.information(self, "تم حفظ النتيجة", "أُضيفت النتيجة إلى السجل append-only محلياً.")
 
     def _refresh_programs(self, select_id: int | None = None) -> None:
         items = self.db.list_programs()
