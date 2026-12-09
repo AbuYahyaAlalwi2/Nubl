@@ -368,6 +368,37 @@ class EvidenceGraphTests(unittest.TestCase):
                     self.assertEqual(tuple(self.db._conn.execute("SELECT * FROM graph_links").fetchone()), before)
                     self.assertIsNone(self.db._conn.execute("SELECT name FROM sqlite_master WHERE name='graph_links__new'").fetchone())
 
+    def test_legacy_migration_validates_link_id_before_copy(self) -> None:
+        # TEXT affinity converts numbers to text, so exercise a value that
+        # remains non-text in SQLite as well as the normal text violations.
+        invalid_ids = (None, b"binary-id", "", "   ", "x" * 101)
+        for invalid_id in invalid_ids:
+            with self.subTest(invalid_id=invalid_id):
+                self._install_exact_legacy_schema()
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO graph_nodes VALUES(?,?,?,?,?,?,?,?)",
+                        ("a", self.program_a, "A", "asset", "asset", str(self.asset_a), "{}", "2025-01-01"),
+                    )
+                    conn.execute(
+                        "INSERT INTO graph_nodes VALUES(?,?,?,?,?,?,?,?)",
+                        ("p", self.program_a, "P", "program", "program", str(self.program_a), "{}", "2025-01-01"),
+                    )
+                    conn.execute(
+                        "INSERT INTO graph_links VALUES(?,?,?,?,?,?,?)",
+                        (invalid_id, self.program_a, "a", "p", "describes", "{}", "2025-01-02"),
+                    )
+                    before = tuple(conn.execute("SELECT * FROM graph_links").fetchone())
+                with self.assertRaises(GraphValidationError):
+                    EvidenceGraph.migrate_legacy_schema(self.db, confirm_unverified_history=True)
+                with self.db._lock:
+                    self.assertEqual(tuple(self.db._conn.execute("SELECT * FROM graph_links").fetchone()), before)
+                    self.assertIsNone(
+                        self.db._conn.execute(
+                            "SELECT name FROM sqlite_master WHERE name IN ('graph_nodes__new', 'graph_links__new')"
+                        ).fetchone()
+                    )
+
     def test_legacy_migration_rejects_noncanonical_node_text_without_rewriting_history(self) -> None:
         for field, invalid_value in (("name", " A "), ("node_type", " asset ")):
             with self.subTest(field=field):
