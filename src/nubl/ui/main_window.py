@@ -36,6 +36,11 @@ from nubl.ui.evidence_snapshot_worker import (
     SnapshotWorkerState,
     run_snapshot_worker,
 )
+from nubl.ui.evidence_import_worker import (
+    EvidenceImportWorkerState,
+    ImportCancelledError,
+    run_evidence_import_worker,
+)
 
 
 class _ResourceState:
@@ -92,6 +97,12 @@ class MainWindow(QMainWindow):
         self._evidence_snapshot_timer = QTimer(self)
         self._evidence_snapshot_timer.setInterval(50)
         self._evidence_snapshot_timer.timeout.connect(self._poll_evidence_snapshot)
+        self._evidence_import_state: EvidenceImportWorkerState | None = None
+        self._evidence_import_thread: threading.Thread | None = None
+        self._evidence_import_timer = QTimer(self)
+        self._evidence_import_timer.setInterval(50)
+        self._evidence_import_timer.timeout.connect(self._poll_evidence_import)
+        self._evidence_import_closed = False
         self.setWindowTitle("Nubl — مختبر أبحاث المكافآت")
         self.resize(1100, 850)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -1212,6 +1223,9 @@ class MainWindow(QMainWindow):
             self._refresh_assets()
 
     def _import_evidence(self) -> None:
+        if self._evidence_import_thread is not None:
+            QMessageBox.information(self, "استيراد جارٍ", "يوجد استيراد محلي قيد التنفيذ؛ انتظر نتيجته.")
+            return
         programs = self.db.list_programs()
         if not programs:
             QMessageBox.information(self, "أضف برنامجاً", "أنشئ برنامجاً أولاً قبل استيراد دليل وربطه به.")
@@ -1227,23 +1241,47 @@ class MainWindow(QMainWindow):
         kind, ok = QInputDialog.getText(self, "نوع الدليل", "مثال: local_note أو policy_snapshot:")
         if not ok or not kind.strip():
             return
+        state = EvidenceImportWorkerState()
+        thread = threading.Thread(
+            target=run_evidence_import_worker,
+            args=(state, file_path, self.evidence_store.root, self.db.path),
+            kwargs={"kind": kind.strip(), "program_id": program["id"]},
+            name="nubl-evidence-import",
+            daemon=True,
+        )
+        self._evidence_import_state = state
+        self._evidence_import_thread = thread
+        self._evidence_import_timer.start()
         try:
-            path = Path(file_path)
-            item = self.evidence_store.save(
-                path.read_bytes(), kind=kind.strip(), tool_name="manual-import", tool_version="0.1.0",
-                program_id=program["id"], sensitivity="unclassified",
-                metadata={"source_filename": path.name},
-            )
+            thread.start()
         except Exception as exc:
-            QMessageBox.critical(self, "تعذر الاستيراد", str(exc))
+            self._evidence_import_timer.stop()
+            self._evidence_import_state = None
+            self._evidence_import_thread = None
+            QMessageBox.warning(self, "تعذر بدء الاستيراد", f"النوع: {type(exc).__name__}.")
+
+    def _poll_evidence_import(self) -> None:
+        state = self._evidence_import_state
+        if state is None or not state.done:
             return
-        # A newly imported record invalidates any pending or completed immutable
-        # review view. The generation makes a running worker's result stale.
+        self._evidence_import_timer.stop()
+        self._evidence_import_state = None
+        self._evidence_import_thread = None
+        if self._evidence_import_closed:
+            return
+        result = state.result
+        if isinstance(result, ImportCancelledError):
+            QMessageBox.information(self, "أُلغي الاستيراد", "أُلغي الاستيراد قبل نشر الدليل.")
+            return
+        if isinstance(result, Exception):
+            QMessageBox.critical(
+                self, "تعذر الاستيراد",
+                f"تعذر الاستيراد المحلي (النوع: {type(result).__name__}). لم تُعرض تفاصيل الملف.",
+            )
+            return
         self._invalidate_evidence_snapshot()
         self._refresh_evidence()
-        # Do this before entering the modal event loop: a pending worker may
-        # complete and be polled while the success message is displayed.
-        QMessageBox.information(self, "تم حفظ الدليل", f"SHA-256:\n{item['sha256']}")
+        QMessageBox.information(self, "تم حفظ الدليل", f"SHA-256:\n{result['sha256']}")
 
     def _capture_evidence_snapshot(self) -> None:
         """Start a bounded, transaction-consistent capture outside the GUI thread."""
@@ -1566,6 +1604,15 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "الإيقاف الطارئ", f"تم إرسال إشارة الإيقاف إلى {count} مهمة.")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._evidence_import_closed = True
+        self._evidence_import_timer.stop()
+        if self._evidence_import_state is not None:
+            self._evidence_import_state.cancel()
+        # Do not join: the worker owns its DB connection and close must not wait
+        # on file I/O. Cancellation is cooperative and cannot undo a publication
+        # that has already entered EvidenceStore.save().
+        self._evidence_import_state = None
+        self._evidence_import_thread = None
         self._evidence_snapshot_closed = True
         self._evidence_snapshot_timer.stop()
         # The worker owns its SQLite connection and is daemonized. Detach it
