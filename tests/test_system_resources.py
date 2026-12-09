@@ -196,3 +196,143 @@ def test_dashboard_displays_bounded_resource_snapshot():
             assert window.resource_memory_label.text().startswith("RAM:")
         finally:
             window.close()
+
+
+@pytest.mark.skipif(QApplication is None, reason="PySide6 is required for this GUI test")
+def test_apply_resource_snapshot_displays_memory_backend_and_process_details():
+    app = QApplication.instance() or QApplication([])
+    snapshot = resources.ResourceSnapshot(
+        memory=resources.MemoryStats(
+            total_bytes=6 * 1024**3,
+            available_bytes=2 * 1024**3,
+            used_bytes=4 * 1024**3,
+        ),
+        processes=(resources.ProcessInfo(321, "worker.exe", 3 * 1024**2),),
+        backend="synthetic-backend",
+    )
+    with TemporaryDirectory() as tmp:
+        window = MainWindow(Path(tmp))
+        try:
+            window._resource_timer.stop()
+            window._apply_resource_snapshot(snapshot)
+
+            assert window.resource_memory_label.text() == (
+                "RAM: 66.7% مستخدمة — 4.00 من 6.00 GiB "
+                "(المتاح 2.00 GiB) — synthetic-backend"
+            )
+            assert window.resource_warning_label.text() == ""
+            assert window.resource_process_table.rowCount() == 1
+            assert [
+                window.resource_process_table.item(0, column).text()
+                for column in range(3)
+            ] == ["321", "worker.exe", "3.0 MiB"]
+        finally:
+            window.close()
+
+
+@pytest.mark.skipif(QApplication is None, reason="PySide6 is required for this GUI test")
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        resources.ResourceSnapshot(
+            memory=None,
+            processes=(resources.ProcessInfo(321, "worker.exe", 3 * 1024**2),),
+            backend="partial-backend",
+            warning="memory unavailable",
+        ),
+        resources.ResourceSnapshot(
+            memory=resources.MemoryStats(6 * 1024**3, 2 * 1024**3, 4 * 1024**3),
+            processes=(resources.ProcessInfo(321, "worker.exe", 3 * 1024**2),),
+            backend="warning-backend",
+            warning="partial measurement",
+        ),
+    ],
+)
+def test_apply_resource_snapshot_warning_or_unavailable_measurement_displays_new_rows(snapshot):
+    app = QApplication.instance() or QApplication([])
+    old_snapshot = resources.ResourceSnapshot(
+        memory=resources.MemoryStats(6 * 1024**3, 2 * 1024**3, 4 * 1024**3),
+        processes=(resources.ProcessInfo(111, "old-worker.exe", 1 * 1024**2),),
+        backend="healthy-backend",
+    )
+    new_process = resources.ProcessInfo(321, "new-worker.exe", 3 * 1024**2)
+    snapshot = resources.ResourceSnapshot(
+        memory=snapshot.memory,
+        processes=(new_process,),
+        backend=snapshot.backend,
+        warning=snapshot.warning,
+    )
+    with TemporaryDirectory() as tmp:
+        window = MainWindow(Path(tmp))
+        try:
+            window._resource_timer.stop()
+            window._apply_resource_snapshot(old_snapshot)
+            assert window.resource_process_table.rowCount() == 1
+
+            window._apply_resource_snapshot(snapshot)
+
+            assert window.resource_process_table.rowCount() == 1
+            assert [
+                window.resource_process_table.item(0, column).text()
+                for column in range(3)
+            ] == ["321", "new-worker.exe", "3.0 MiB"]
+            assert "old-worker.exe" not in window.resource_process_table.item(0, 1).text()
+            assert window.resource_warning_label.text() == snapshot.warning
+            assert "0.0%" not in window.resource_memory_label.text()
+            assert "0.00" not in window.resource_memory_label.text()
+        finally:
+            window.close()
+
+
+@pytest.mark.skipif(QApplication is None, reason="PySide6 is required for this GUI test")
+def test_apply_empty_resource_snapshot_clears_old_rows():
+    app = QApplication.instance() or QApplication([])
+    old_snapshot = resources.ResourceSnapshot(
+        memory=resources.MemoryStats(6 * 1024**3, 2 * 1024**3, 4 * 1024**3),
+        processes=(resources.ProcessInfo(111, "old-worker.exe", 1 * 1024**2),),
+        backend="healthy-backend",
+    )
+    empty_snapshot = resources.ResourceSnapshot(
+        memory=None,
+        processes=(),
+        backend="empty-backend",
+        warning="process measurement unavailable",
+    )
+    with TemporaryDirectory() as tmp:
+        window = MainWindow(Path(tmp))
+        try:
+            window._resource_timer.stop()
+            window._apply_resource_snapshot(old_snapshot)
+            assert window.resource_process_table.rowCount() == 1
+
+            window._apply_resource_snapshot(empty_snapshot)
+
+            assert window.resource_process_table.rowCount() == 0
+            assert window.resource_warning_label.text() == empty_snapshot.warning
+        finally:
+            window.close()
+
+
+@pytest.mark.skipif(QApplication is None, reason="PySide6 is required for this GUI test")
+def test_apply_resource_snapshot_exception_clears_old_rows_without_successful_zero():
+    app = QApplication.instance() or QApplication([])
+    healthy = resources.ResourceSnapshot(
+        memory=resources.MemoryStats(6 * 1024**3, 2 * 1024**3, 4 * 1024**3),
+        processes=(resources.ProcessInfo(321, "worker.exe", 3 * 1024**2),),
+        backend="healthy-backend",
+    )
+    with TemporaryDirectory() as tmp:
+        window = MainWindow(Path(tmp))
+        try:
+            window._resource_timer.stop()
+            window._apply_resource_snapshot(healthy)
+            assert window.resource_process_table.rowCount() == 1
+
+            window._apply_resource_snapshot(RuntimeError("synthetic failure"))
+
+            assert window.resource_process_table.rowCount() == 0
+            assert window.resource_memory_label.text() == "RAM: تعذر القياس"
+            assert "RuntimeError" in window.resource_warning_label.text()
+            assert "0" not in window.resource_memory_label.text()
+        finally:
+            window.close()
