@@ -458,7 +458,32 @@ class MainWindow(QMainWindow):
         self.evidence_table.horizontalHeader().setStretchLastSection(True)
         self.evidence_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.evidence_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        layout.addWidget(self.evidence_table)
+        layout.addWidget(self.evidence_table, 1)
+        self.evidence_page = 1
+        self.evidence_page_size = 100
+        paging = QHBoxLayout()
+        self.evidence_first_button = QPushButton("الأولى")
+        self.evidence_first_button.clicked.connect(lambda: self._set_evidence_page(1))
+        paging.addWidget(self.evidence_first_button)
+        self.evidence_previous_button = QPushButton("السابقة")
+        self.evidence_previous_button.clicked.connect(lambda: self._set_evidence_page(self.evidence_page - 1))
+        paging.addWidget(self.evidence_previous_button)
+        self.evidence_page_label = QLabel("صفحة 1 من 1")
+        paging.addWidget(self.evidence_page_label, 1)
+        self.evidence_next_button = QPushButton("التالية")
+        self.evidence_next_button.clicked.connect(lambda: self._set_evidence_page(self.evidence_page + 1))
+        paging.addWidget(self.evidence_next_button)
+        self.evidence_last_button = QPushButton("الأخيرة")
+        self.evidence_last_button.clicked.connect(self._go_last_evidence_page)
+        paging.addWidget(self.evidence_last_button)
+        self.evidence_refresh_button = QPushButton("تحديث القائمة")
+        self.evidence_refresh_button.clicked.connect(self._refresh_evidence)
+        paging.addWidget(self.evidence_refresh_button)
+        layout.addLayout(paging)
+        self.evidence_count_label = QLabel("")
+        self.evidence_count_label.setWordWrap(True)
+        self.evidence_count_label.setStyleSheet("color:#664d03; background:#fff3cd; padding:6px")
+        layout.addWidget(self.evidence_count_label)
         self._refresh_evidence()
         return page
 
@@ -1013,18 +1038,59 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "تم حفظ الدليل", f"SHA-256:\n{item['sha256']}")
         self._refresh_evidence()
 
-    def _refresh_evidence(self) -> None:
+    def _refresh_evidence(self, requested_page: int | None = None, *, page=None) -> bool:
         if not hasattr(self, "evidence_table"):
-            return
-        items = self.db.list_evidence()
-        self.evidence_table.setRowCount(len(items))
-        for row, item in enumerate(items):
+            return False
+        try:
+            if page is None:
+                requested_page = self.evidence_page if requested_page is None else requested_page
+                page = self.db.list_evidence_page(requested_page, self.evidence_page_size)
+            # A delete can make the current page empty or out of range. Clamp and
+            # re-read only when the first result proves that clamping is needed.
+            if page.page > page.page_count and page.total:
+                page = self.db.list_evidence_page(page.page_count, self.evidence_page_size)
+            elif page.page > 1 and not page.items and not page.total:
+                page = self.db.list_evidence_page(1, self.evidence_page_size)
+        except (sqlite3.DatabaseError, ValueError) as exc:
+            QMessageBox.warning(self, "تعذر تحديث قائمة الأدلة", str(exc))
+            return False
+        self.evidence_table.setRowCount(len(page.items))
+        for row, item in enumerate(page.items):
             values = (item["kind"], item["sha256"], item["tool_name"], item["captured_at"], item["sensitivity"])
             for col, value in enumerate(values):
                 table_item = QTableWidgetItem(str(value))
                 if col == 0:
                     table_item.setData(Qt.ItemDataRole.UserRole, item["id"])
                 self.evidence_table.setItem(row, col, table_item)
+        self.evidence_page = page.page
+        first = (self.evidence_page - 1) * self.evidence_page_size + 1 if page.total else 0
+        last = min(self.evidence_page * self.evidence_page_size, page.total)
+        self.evidence_page_label.setText(f"صفحة {self.evidence_page} من {page.page_count}")
+        self.evidence_count_label.setText(
+            f"عرض {first}–{last} من {page.total} دليلاً — الحد {page.page_size}. "
+            "القائمة حيّة وليست لقطة ثابتة؛ قد تتغير الصفحات عند إضافة أو حذف أدلة، فاضغط «تحديث القائمة»."
+        )
+        self.evidence_first_button.setEnabled(page.has_previous)
+        self.evidence_previous_button.setEnabled(page.has_previous)
+        self.evidence_next_button.setEnabled(page.has_next)
+        self.evidence_last_button.setEnabled(page.has_next)
+        return True
+
+    def _set_evidence_page(self, page: int) -> None:
+        try:
+            # Validate through the database contract before changing UI state.
+            # This also rejects bools, floats, strings, and oversized pages.
+            page_result = self.db.list_evidence_page(page, self.evidence_page_size)
+            self._refresh_evidence(page, page=page_result)
+        except (TypeError, ValueError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, "تعذر عرض صفحة الأدلة", str(exc))
+
+    def _go_last_evidence_page(self) -> None:
+        try:
+            page = self.db.list_evidence_page(1, self.evidence_page_size)
+            self._set_evidence_page(page.page_count)
+        except (TypeError, ValueError, sqlite3.DatabaseError) as exc:
+            QMessageBox.warning(self, "تعذر عرض صفحة الأدلة", str(exc))
 
     def _selected_evidence_ids(self) -> list[str]:
         """Return selected evidence IDs, preserving table order and removing duplicates."""
