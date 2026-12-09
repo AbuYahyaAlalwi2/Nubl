@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS capabilities (
     id TEXT PRIMARY KEY,
     program_id INTEGER NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
     allowed_hosts_json TEXT NOT NULL,
+    excluded_hosts_json TEXT NOT NULL DEFAULT '[]',
     allowed_actions_json TEXT NOT NULL,
     category TEXT NOT NULL,
     starts_at TEXT NOT NULL,
@@ -139,7 +140,22 @@ class Database:
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(SCHEMA)
+        self._migrate_capability_exclusions()
         self._conn.commit()
+
+    def _migrate_capability_exclusions(self) -> None:
+        """Add the exclusions column to pre-exclusion databases in place.
+
+        The migration only adds a nullable-free column with an empty JSON
+        default; existing capability rows and all other tables remain intact.
+        """
+        columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(capabilities)").fetchall()
+        }
+        if "excluded_hosts_json" not in columns:
+            self._conn.execute(
+                "ALTER TABLE capabilities ADD COLUMN excluded_hosts_json TEXT NOT NULL DEFAULT '[]'"
+            )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -295,10 +311,11 @@ class Database:
         with self.transaction() as conn:
             conn.execute(
                 """INSERT INTO capabilities
-                (id,program_id,allowed_hosts_json,allowed_actions_json,category,starts_at,expires_at,
+                (id,program_id,allowed_hosts_json,excluded_hosts_json,allowed_actions_json,category,starts_at,expires_at,
                  max_rps,max_concurrency,source_url,approved,status,created_at,approved_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (data["id"], data["program_id"], json.dumps(data["allowed_hosts"]),
+                 json.dumps(data.get("excluded_hosts", [])),
                  json.dumps(data["allowed_actions"]), data["category"], data["starts_at"],
                  data["expires_at"], data["max_rps"], data["max_concurrency"], data["source_url"],
                  int(data.get("approved", False)), data.get("status", "active"), utc_now(),
@@ -317,6 +334,7 @@ class Database:
                 return None
             result = dict(row)
             result["allowed_hosts"] = json.loads(result.pop("allowed_hosts_json"))
+            result["excluded_hosts"] = json.loads(result.pop("excluded_hosts_json", "[]"))
             result["allowed_actions"] = json.loads(result.pop("allowed_actions_json"))
             return result
 

@@ -61,6 +61,15 @@ def _validate_capability(cap: Any) -> None:
         raise ValueError("قائمة الأصول غير صالحة")
     if any(not isinstance(pattern, str) or not pattern for pattern in cap["allowed_hosts"]):
         raise ValueError("قائمة الأصول غير صالحة")
+    excluded_hosts = cap.get("excluded_hosts", [])
+    if not isinstance(excluded_hosts, list):
+        raise ValueError("قائمة استثناءات الأصول غير صالحة")
+    if any(not isinstance(pattern, str) or not pattern for pattern in excluded_hosts):
+        raise ValueError("قائمة استثناءات الأصول غير صالحة")
+    # Validate every pattern before matching; a matching early allow entry
+    # must not hide malformed later entries through any() short-circuiting.
+    for pattern in (*cap["allowed_hosts"], *excluded_hosts):
+        normalize_scope_pattern(pattern)
     if not isinstance(cap["source_url"], str) or not cap["source_url"].startswith(("https://", "http://")):
         raise ValueError("مصدر الإذن غير صالح")
     if not _valid_finite_real(cap["max_rps"]) or cap["max_rps"] <= 0:
@@ -106,8 +115,14 @@ class ScopeEnforcer:
                 raise ScopeDenied("العملية غير مدرجة في التصريح")
             host = normalize_host(target)
             try:
+                # Exclusions are evaluated first: a deny always wins, even
+                # when a broader wildcard in allowed_hosts also matches.
+                if any(host_matches(pattern, host) for pattern in cap.get("excluded_hosts", [])):
+                    raise ScopeDenied("الهدف مستثنى صراحة من النطاق")
                 in_scope = any(host_matches(pattern, host) for pattern in cap["allowed_hosts"])
-            except (ScopeDenied, TypeError, ValueError):
+            except ScopeDenied:
+                raise
+            except (TypeError, ValueError):
                 raise ScopeDenied("نمط الأصول في التصريح غير صالح")
             if not in_scope:
                 raise ScopeDenied("الهدف خارج النطاق المصرح به")
