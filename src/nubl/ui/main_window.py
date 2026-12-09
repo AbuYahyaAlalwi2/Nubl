@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
 from nubl.core.database import Database
 from nubl.core.derivation import DerivationEngine
 from nubl.core.evidence import EvidenceStore
+from nubl.core.evidence_catalog_snapshot import CatalogSnapshotError
 from nubl.core.backup import create_backup
 from nubl.core.feedback_outcomes import FeedbackOutcomeError, FeedbackOutcomeStore, OUTCOMES
 from nubl.core.finding_promotion import FindingPromotionService, PromotionError
@@ -30,6 +31,11 @@ from nubl.core.report_export import ReportExportError, build_local_report
 from nubl.core.system_resources import ResourceSnapshot, collect_snapshot
 from nubl.ui.report_manifest_dialog import ReportManifestDialog
 from nubl.ui.running_runs import MAX_PAGE_SIZE, MAX_TOTAL, RunningRunsPage, read_running_runs
+from nubl.ui.evidence_snapshot_worker import (
+    SnapshotBusyError,
+    SnapshotWorkerState,
+    run_snapshot_worker,
+)
 
 
 class _ResourceState:
@@ -62,6 +68,7 @@ class MainWindow(QMainWindow):
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db = Database(data_dir / "nubl.sqlite3")
         self.evidence_store = EvidenceStore(data_dir / "evidence", self.db)
+        self.evidence_catalog_snapshot = None
         self.derivation_engine = DerivationEngine(self.db, self.evidence_store)
         # This service only records an explicit human selection. It never confirms
         # a finding and does not perform network research or authorization.
@@ -77,6 +84,14 @@ class MainWindow(QMainWindow):
         except (FeedbackOutcomeError, sqlite3.DatabaseError) as exc:
             self._feedback_disabled_reason = str(exc)
         self.jobs = JobManager(self.db)
+        self._evidence_snapshot_state: SnapshotWorkerState | None = None
+        self._evidence_snapshot_thread: threading.Thread | None = None
+        self._evidence_snapshot_generation = 0
+        self._evidence_snapshot_pending_generation: int | None = None
+        self._evidence_snapshot_closed = False
+        self._evidence_snapshot_timer = QTimer(self)
+        self._evidence_snapshot_timer.setInterval(50)
+        self._evidence_snapshot_timer.timeout.connect(self._poll_evidence_snapshot)
         self.setWindowTitle("Nubl — مختبر أبحاث المكافآت")
         self.resize(1100, 850)
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -614,7 +629,9 @@ class MainWindow(QMainWindow):
         hint = QLabel(
             "استيراد ملف محلي إلى مخزن أدلة للقراءة فقط مع بصمة SHA-256. "
             "يمكن اختيار دليل محفوظ ثم تشغيل قاعدة NUBL-FINDING التجريبية محلياً؛ "
-            "الناتج مرشح للمراجعة وليس كشف ثغرة أو تأكيداً تلقائياً."
+            "الناتج مرشح للمراجعة وليس كشف ثغرة أو تأكيداً تلقائياً. "
+            "تنبيه: قد تحتوي metadata المحفوظة على بيانات حساسة؛ لا تُعرض metadata الخام في اللقطة. "
+            "البصمة لا تثبت وجود الملفات أو أصالتها، والتعديلات اللاحقة لا تظهر في اللقطة."
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -628,12 +645,21 @@ class MainWindow(QMainWindow):
         backup_button = QPushButton("حفظ نسخة SQLite")
         backup_button.clicked.connect(self._save_sqlite_backup)
         evidence_buttons.addWidget(backup_button)
+        snapshot_button = QPushButton("إنشاء لقطة مراجعة ثابتة")
+        snapshot_button.setObjectName("evidenceSnapshotButton")
+        snapshot_button.clicked.connect(self._capture_evidence_snapshot)
+        self.evidence_snapshot_button = snapshot_button
+        evidence_buttons.addWidget(snapshot_button)
+        clear_snapshot_button = QPushButton("العودة للقائمة الحية")
+        clear_snapshot_button.clicked.connect(self._clear_evidence_snapshot)
+        evidence_buttons.addWidget(clear_snapshot_button)
         layout.addLayout(evidence_buttons)
         self.evidence_table = QTableWidget(0, 5)
         self.evidence_table.setHorizontalHeaderLabels(["النوع", "SHA-256", "الأداة", "التوقيت (UTC)", "الحساسية"])
         self.evidence_table.horizontalHeader().setStretchLastSection(True)
         self.evidence_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.evidence_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.evidence_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.evidence_table, 1)
         self.evidence_page = 1
         self.evidence_page_size = 100
@@ -1211,62 +1237,208 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "تعذر الاستيراد", str(exc))
             return
+        # A newly imported record invalidates any pending or completed immutable
+        # review view. The generation makes a running worker's result stale.
+        self._invalidate_evidence_snapshot()
+        self._refresh_evidence()
+        # Do this before entering the modal event loop: a pending worker may
+        # complete and be polled while the success message is displayed.
         QMessageBox.information(self, "تم حفظ الدليل", f"SHA-256:\n{item['sha256']}")
+
+    def _capture_evidence_snapshot(self) -> None:
+        """Start a bounded, transaction-consistent capture outside the GUI thread."""
+        if not hasattr(self, "evidence_table") or self._evidence_snapshot_closed:
+            return
+        if self._evidence_snapshot_thread is not None:
+            return
+        self._evidence_snapshot_generation += 1
+        self._evidence_snapshot_pending_generation = self._evidence_snapshot_generation
+        state = SnapshotWorkerState()
+        thread = threading.Thread(
+            target=run_snapshot_worker,
+            args=(state, self.db.path),
+            name="nubl-evidence-snapshot",
+            daemon=True,
+        )
+        self._evidence_snapshot_state = state
+        self._evidence_snapshot_thread = thread
+        self.evidence_snapshot_button.setEnabled(False)
+        self.evidence_count_label.setText(
+            "جارٍ إنشاء لقطة محلية متسقة في عامل منفصل… لا تُعرض metadata الخام."
+        )
+        self._evidence_snapshot_timer.start()
+        try:
+            thread.start()
+        except Exception as exc:
+            self._evidence_snapshot_timer.stop()
+            self._evidence_snapshot_state = None
+            self._evidence_snapshot_thread = None
+            self._evidence_snapshot_pending_generation = None
+            self.evidence_snapshot_button.setEnabled(True)
+            self._refresh_evidence()
+            QMessageBox.warning(
+                self,
+                "تعذر بدء لقطة الأدلة",
+                "تعذر بدء العامل المحلي للقطة الأدلة. "
+                f"النوع: {type(exc).__name__}.",
+            )
+
+    def _invalidate_evidence_snapshot(self) -> None:
+        """Invalidate snapshot results without cancelling or replacing workers."""
+        self._evidence_snapshot_generation += 1
+        self.evidence_catalog_snapshot = None
+
+    def _poll_evidence_snapshot(self) -> None:
+        state = self._evidence_snapshot_state
+        if state is None or not state.done:
+            return
+        self._evidence_snapshot_timer.stop()
+        self._evidence_snapshot_state = None
+        self._evidence_snapshot_thread = None
+        pending_generation = self._evidence_snapshot_pending_generation
+        self._evidence_snapshot_pending_generation = None
+        if self._evidence_snapshot_closed or not hasattr(self, "evidence_table"):
+            return
+        self.evidence_snapshot_button.setEnabled(True)
+        result = state.result
+        # The worker is consumed above, but an import or live-view switch may
+        # have invalidated its result while it was running.
+        if pending_generation != self._evidence_snapshot_generation:
+            return
+        if isinstance(result, Exception):
+            if isinstance(result, SnapshotBusyError):
+                self._refresh_evidence()
+                QMessageBox.information(
+                    self, "لقطة الأدلة مشغولة",
+                    "BUSY: توجد لقطة أدلة أخرى قيد التنفيذ في هذه العملية. "
+                    "انتظر انتهاءها ثم أعد المحاولة.",
+                )
+                return
+            QMessageBox.warning(
+                self, "تعذر إنشاء لقطة الأدلة",
+                "تعذر إنشاء اللقطة المحلية (خطأ SQLite أو حد أمان). "
+                f"النوع: {type(result).__name__}. لم تُعرض تفاصيل داخلية.",
+            )
+            self._refresh_evidence()
+            return
+        self.evidence_catalog_snapshot = result
+        self.evidence_page = 1
+        self._refresh_evidence()
+
+    def _clear_evidence_snapshot(self) -> None:
+        """Return to the live database-backed evidence list."""
+        self._invalidate_evidence_snapshot()
+        self.evidence_page = 1
         self._refresh_evidence()
 
     def _refresh_evidence(self, requested_page: int | None = None, *, page=None) -> bool:
         if not hasattr(self, "evidence_table"):
             return False
+        snapshot = self.evidence_catalog_snapshot
         try:
-            if page is None:
+            if snapshot is not None:
                 requested_page = self.evidence_page if requested_page is None else requested_page
-                page = self.db.list_evidence_page(requested_page, self.evidence_page_size)
-            # A delete can make the current page empty or out of range. Clamp and
-            # re-read only when the first result proves that clamping is needed.
-            if page.page > page.page_count and page.total:
-                page = self.db.list_evidence_page(page.page_count, self.evidence_page_size)
-            elif page.page > 1 and not page.items and not page.total:
-                page = self.db.list_evidence_page(1, self.evidence_page_size)
-        except (sqlite3.DatabaseError, ValueError) as exc:
-            QMessageBox.warning(self, "تعذر تحديث قائمة الأدلة", str(exc))
+                if type(requested_page) is not int or requested_page < 1:
+                    raise ValueError("page must be a positive integer")
+                page_count = max(1, math.ceil(snapshot.total / self.evidence_page_size))
+                if requested_page > page_count:
+                    requested_page = page_count
+                snapshot_page = snapshot.page(
+                    offset=(requested_page - 1) * self.evidence_page_size,
+                    limit=self.evidence_page_size,
+                )
+                items = list(snapshot_page.records)
+                total = snapshot.total
+                current_page = requested_page
+                page_size = self.evidence_page_size
+                has_previous = current_page > 1
+                has_next = current_page < page_count
+                snapshot_digest = snapshot.sha256
+            else:
+                if page is None:
+                    requested_page = self.evidence_page if requested_page is None else requested_page
+                    page = self.db.list_evidence_page(requested_page, self.evidence_page_size)
+                # A delete can make the current page empty or out of range. Clamp and
+                # re-read only when the first result proves that clamping is needed.
+                if page.page > page.page_count and page.total:
+                    page = self.db.list_evidence_page(page.page_count, self.evidence_page_size)
+                elif page.page > 1 and not page.items and not page.total:
+                    page = self.db.list_evidence_page(1, self.evidence_page_size)
+                items = page.items
+                total = page.total
+                current_page = page.page
+                page_size = page.page_size
+                has_previous = page.has_previous
+                has_next = page.has_next
+                snapshot_digest = None
+        except (sqlite3.DatabaseError, ValueError, CatalogSnapshotError) as exc:
+            QMessageBox.warning(
+                self, "تعذر تحديث قائمة الأدلة",
+                "تعذر تحديث القائمة المحلية. لم تُعرض تفاصيل داخلية؛ "
+                f"نوع الخطأ: {type(exc).__name__}.",
+            )
             return False
-        self.evidence_table.setRowCount(len(page.items))
-        for row, item in enumerate(page.items):
+        self.evidence_table.setRowCount(len(items))
+        for row, item in enumerate(items):
             values = (item["kind"], item["sha256"], item["tool_name"], item["captured_at"], item["sensitivity"])
             for col, value in enumerate(values):
                 table_item = QTableWidgetItem(str(value))
                 if col == 0:
                     table_item.setData(Qt.ItemDataRole.UserRole, item["id"])
                 self.evidence_table.setItem(row, col, table_item)
-        self.evidence_page = page.page
-        first = (self.evidence_page - 1) * self.evidence_page_size + 1 if page.total else 0
-        last = min(self.evidence_page * self.evidence_page_size, page.total)
-        self.evidence_page_label.setText(f"صفحة {self.evidence_page} من {page.page_count}")
-        self.evidence_count_label.setText(
-            f"عرض {first}–{last} من {page.total} دليلاً — الحد {page.page_size}. "
-            "القائمة حيّة وليست لقطة ثابتة؛ قد تتغير الصفحات عند إضافة أو حذف أدلة، فاضغط «تحديث القائمة»."
-        )
-        self.evidence_first_button.setEnabled(page.has_previous)
-        self.evidence_previous_button.setEnabled(page.has_previous)
-        self.evidence_next_button.setEnabled(page.has_next)
-        self.evidence_last_button.setEnabled(page.has_next)
+        self.evidence_page = current_page
+        page_count = max(1, math.ceil(total / page_size))
+        first = (self.evidence_page - 1) * page_size + 1 if total else 0
+        last = min(self.evidence_page * page_size, total)
+        self.evidence_page_label.setText(f"صفحة {self.evidence_page} من {page_count}")
+        if snapshot_digest:
+            message = (
+                f"عرض {first}–{last} من {total} دليلاً — لقطة ثابتة للمراجعة. "
+                f"SHA-256: {snapshot_digest}"
+            )
+        else:
+            message = (
+                f"عرض {first}–{last} من {total} دليلاً — الحد {page_size}. "
+                "القائمة حيّة وليست لقطة ثابتة؛ قد تتغير الصفحات عند إضافة أو حذف أدلة، فاضغط «تحديث القائمة»."
+            )
+        self.evidence_count_label.setText(message)
+        self.evidence_first_button.setEnabled(has_previous)
+        self.evidence_previous_button.setEnabled(has_previous)
+        self.evidence_next_button.setEnabled(has_next)
+        self.evidence_last_button.setEnabled(has_next)
         return True
 
     def _set_evidence_page(self, page: int) -> None:
         try:
+            if self.evidence_catalog_snapshot is not None:
+                self._refresh_evidence(page)
+                return
             # Validate through the database contract before changing UI state.
             # This also rejects bools, floats, strings, and oversized pages.
             page_result = self.db.list_evidence_page(page, self.evidence_page_size)
             self._refresh_evidence(page, page=page_result)
         except (TypeError, ValueError, sqlite3.DatabaseError) as exc:
-            QMessageBox.warning(self, "تعذر عرض صفحة الأدلة", str(exc))
+            QMessageBox.warning(
+                self, "تعذر عرض صفحة الأدلة",
+                "تعذر عرض الصفحة المحلية. لم تُعرض تفاصيل داخلية؛ "
+                f"نوع الخطأ: {type(exc).__name__}.",
+            )
 
     def _go_last_evidence_page(self) -> None:
         try:
+            if self.evidence_catalog_snapshot is not None:
+                self._refresh_evidence(max(1, math.ceil(
+                    self.evidence_catalog_snapshot.total / self.evidence_page_size
+                )))
+                return
             page = self.db.list_evidence_page(1, self.evidence_page_size)
             self._set_evidence_page(page.page_count)
         except (TypeError, ValueError, sqlite3.DatabaseError) as exc:
-            QMessageBox.warning(self, "تعذر عرض صفحة الأدلة", str(exc))
+            QMessageBox.warning(
+                self, "تعذر عرض صفحة الأدلة",
+                "تعذر عرض الصفحة المحلية. لم تُعرض تفاصيل داخلية؛ "
+                f"نوع الخطأ: {type(exc).__name__}.",
+            )
 
     def _selected_evidence_ids(self) -> list[str]:
         """Return selected evidence IDs, preserving table order and removing duplicates."""
@@ -1394,6 +1566,12 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "الإيقاف الطارئ", f"تم إرسال إشارة الإيقاف إلى {count} مهمة.")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._evidence_snapshot_closed = True
+        self._evidence_snapshot_timer.stop()
+        # The worker owns its SQLite connection and is daemonized. Detach it
+        # without join: closing the window must never wait on SQLite I/O.
+        self._evidence_snapshot_state = None
+        self._evidence_snapshot_thread = None
         self._resource_closed = True
         self._resource_timer.stop()
         # Detach immediately. The daemon thread owns only Python state until
