@@ -29,6 +29,7 @@ from nubl.core.policies import extract_scope_candidates
 from nubl.core.report_export import ReportExportError, build_local_report
 from nubl.core.system_resources import ResourceSnapshot, collect_snapshot
 from nubl.ui.report_manifest_dialog import ReportManifestDialog
+from nubl.ui.running_runs import MAX_PAGE_SIZE, MAX_TOTAL, RunningRunsPage, read_running_runs
 
 
 class _ResourceState:
@@ -144,6 +145,7 @@ class MainWindow(QMainWindow):
         self.job_status_label.setWordWrap(True)
         self.job_status_label.setStyleSheet("background:#f8f9fa; padding:8px")
         layout.addWidget(self.job_status_label)
+        layout.addWidget(self._running_runs(), 1)
         self._refresh_job_status()
         layout.addStretch(1)
         return page
@@ -179,6 +181,180 @@ class MainWindow(QMainWindow):
                 f"اكتمل تصريف طلب الإيقاف التعاوني: انتهت {finished} من أصل {total} مهمة. "
                 "تم حفظ الحالات النهائية بنجاح؛ لم تُقتل الخيوط ولم يُفرض إيقاف فوري."
             )
+
+    def _running_runs(self) -> QWidget:
+        """Show persisted ``running`` rows without claiming worker liveness."""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        heading = QLabel("سجلات التشغيل الجاري — قراءة فقط")
+        heading.setStyleSheet("font-size: 18px; font-weight: 600; padding: 8px")
+        layout.addWidget(heading)
+        notice = QLabel(
+            "هذه قائمة لسجلات SQLite التي تحمل الحالة running عند فتح التطبيق أو عند طلب التحديث، مع حد لعدد السجلات المعروضة في الصفحة. "
+            "قد تكون المهمة جارية فعلاً، أو عالقة بعد عطل/فشل تخزين؛ السجل لا يثبت أن العامل ما زال حياً. "
+            "لا يغيّر هذا العرض الحالات، ولا يعيد تشغيل المهام، ولا يفترض الحصرية بين عمليات التطبيق. "
+            "أعمدة الهدف والتفاصيل والاستثناءات الخام غير معروضة هنا؛ وقد يتضمن المعرّف أو الاسم بيانات حساسة، "
+            "وهما يُعرضان كما حُفظا دون تنقيح."
+        )
+        notice.setObjectName("runningRunsSafetyNotice")
+        notice.setWordWrap(True)
+        notice.setStyleSheet("background:#fff3cd; color:#664d03; padding:12px")
+        layout.addWidget(notice)
+
+        self.running_runs_table = QTableWidget(0, 3)
+        self.running_runs_table.setObjectName("runningRunsTable")
+        self.running_runs_table.setHorizontalHeaderLabels(["المعرّف", "اسم التشغيل", "بدأ (UTC)"])
+        self.running_runs_table.horizontalHeader().setStretchLastSection(True)
+        self.running_runs_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.running_runs_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        layout.addWidget(self.running_runs_table, 1)
+
+        controls = QHBoxLayout()
+        self.running_runs_previous_button = QPushButton("السابقة")
+        self.running_runs_previous_button.clicked.connect(
+            lambda: self._set_running_runs_page(self.running_runs_page - 1)
+        )
+        controls.addWidget(self.running_runs_previous_button)
+        self.running_runs_page_label = QLabel("صفحة 1 من 1")
+        controls.addWidget(self.running_runs_page_label, 1)
+        self.running_runs_next_button = QPushButton("التالية")
+        self.running_runs_next_button.clicked.connect(
+            lambda: self._set_running_runs_page(self.running_runs_page + 1)
+        )
+        controls.addWidget(self.running_runs_next_button)
+        self.running_runs_refresh_button = QPushButton("تحديث السجل")
+        self.running_runs_refresh_button.setObjectName("runningRunsRefreshButton")
+        self.running_runs_refresh_button.clicked.connect(self._refresh_running_runs)
+        controls.addWidget(self.running_runs_refresh_button)
+        layout.addLayout(controls)
+
+        self.running_runs_count_label = QLabel("")
+        self.running_runs_count_label.setObjectName("runningRunsCountLabel")
+        self.running_runs_count_label.setWordWrap(True)
+        self.running_runs_count_label.setStyleSheet("color:#664d03; background:#f8f9fa; padding:6px")
+        layout.addWidget(self.running_runs_count_label)
+        self.running_runs_page = 1
+        self.running_runs_page_size = min(25, MAX_PAGE_SIZE)
+        self._refresh_running_runs()
+        return page
+
+    def _normalize_running_runs_page(self, page: object) -> int | None:
+        """Return a bounded page number, or reject an invalid page value."""
+        page_size = getattr(self, "running_runs_page_size", min(25, MAX_PAGE_SIZE))
+        if (
+            isinstance(page_size, bool)
+            or not isinstance(page_size, int)
+            or not 1 <= page_size <= MAX_PAGE_SIZE
+        ):
+            page_size = min(25, MAX_PAGE_SIZE)
+        max_page = max(1, math.ceil(MAX_TOTAL / page_size))
+        if isinstance(page, bool) or not isinstance(page, int):
+            return None
+        return min(max(1, page), max_page)
+
+    def _set_running_runs_page(self, page: int) -> None:
+        if not hasattr(self, "running_runs_page"):
+            return
+        normalized_page = self._normalize_running_runs_page(page)
+        if normalized_page is None:
+            return
+        self.running_runs_page = normalized_page
+        self._refresh_running_runs()
+
+    def _refresh_running_runs(self) -> RunningRunsPage | None:
+        if not hasattr(self, "running_runs_table"):
+            return None
+        page = self._normalize_running_runs_page(getattr(self, "running_runs_page", 1))
+        if page is None:
+            page = 1
+        self.running_runs_page = page
+
+        def safe_read(page: int) -> RunningRunsPage:
+            try:
+                return read_running_runs(
+                    self.db, page=page, page_size=self.running_runs_page_size
+                )
+            except Exception:
+                # Startup and manual refresh must not be taken down by a legacy or
+                # concurrently altered SQLite schema; never expose raw exception text.
+                return RunningRunsPage(
+                    (), 0, page, self.running_runs_page_size,
+                    "تعذر قراءة سجل التشغيل المحلي",
+                )
+
+        result = safe_read(page)
+        result_page = self._normalize_running_runs_page(result.page)
+        if result_page is None:
+            result_page = page
+        if result.page != result_page:
+            result = RunningRunsPage(
+                result.items,
+                result.total,
+                result_page,
+                result.page_size,
+                result.error,
+                result.total_truncated,
+            )
+        if result.error:
+            # An error carries no trustworthy pagination state. Keep the UI on a
+            # safe first page and do not expose misleading page/count metadata.
+            self.running_runs_page = 1
+            result = RunningRunsPage(
+                result.items,
+                result.total,
+                1,
+                result.page_size,
+                result.error,
+                result.total_truncated,
+            )
+        # COUNT and SELECT are separate reads, so concurrent changes can still make
+        # a page empty or stale. Re-read once at the bounded last page when COUNT
+        # shows the requested page no longer exists; a later refresh may be needed.
+        if not result.error and result.page > result.page_count:
+            self.running_runs_page = result.page_count
+            result = safe_read(self.running_runs_page)
+        else:
+            self.running_runs_page = result.page
+        if result.error:
+            # The bounded-page retry may fail after the first read succeeded;
+            # normalize again after all reads so error state never leaks page 2+.
+            self.running_runs_page = 1
+            result = RunningRunsPage(
+                result.items,
+                result.total,
+                1,
+                result.page_size,
+                result.error,
+                result.total_truncated,
+            )
+        self.running_runs_table.setRowCount(len(result.items))
+        for row, item in enumerate(result.items):
+            for column, value in enumerate((item.run_id, item.name, item.started_at)):
+                self.running_runs_table.setItem(row, column, QTableWidgetItem(value))
+        if result.error:
+            self.running_runs_count_label.setText(
+                f"{result.error}. لم تُحذف أو تُعدّل أي بيانات؛ جرّب التحديث لاحقاً."
+            )
+        else:
+            if result.total_truncated:
+                self.running_runs_count_label.setText(
+                    f"المعروض {len(result.items)} من السجلات running (حد العرض {MAX_PAGE_SIZE} لكل صفحة). "
+                    f"العدد على الأقل {MAX_TOTAL} سجل؛ توجد نتائج إضافية غير قابلة للتصفح."
+                )
+            else:
+                self.running_runs_count_label.setText(
+                    f"المعروض {len(result.items)} من أصل {result.total} سجل running "
+                    f"(حد العرض {MAX_PAGE_SIZE} لكل صفحة)."
+                )
+        if result.error:
+            self.running_runs_page_label.setText("التنقل غير متاح")
+            self.running_runs_previous_button.setEnabled(False)
+            self.running_runs_next_button.setEnabled(False)
+        else:
+            self.running_runs_page_label.setText(f"صفحة {result.page} من {result.page_count}")
+            self.running_runs_previous_button.setEnabled(result.page > 1)
+            self.running_runs_next_button.setEnabled(result.page < result.page_count)
+        return result
 
     def _refresh_resources(self) -> None:
         """Refresh metrics in a worker; a slow OS API must not block the UI thread."""
