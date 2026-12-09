@@ -32,10 +32,50 @@ class JobManager:
         # not a safe way to decide whether close() is being called by a worker.
         self._running: dict[str, int] = {}
         self._finish_errors: dict[str, BaseException] = {}
+        self._emergency_total = 0
+        self._emergency_finished = 0
+        self._emergency_failed = 0
+        # Runs captured by a particular emergency request.  This is separate
+        # from _stop_all: a worker can persist its terminal state just before
+        # the request, or between finish_run() and its return, and must not be
+        # attributed to a request that did not capture it.
+        self._emergency_runs: set[str] = set()
+        self._emergency_accounted: set[str] = set()
+
+    def _record_emergency_result_locked(self, run_id: str, *, success: bool) -> None:
+        """Record one persisted terminal result for a captured run.
+
+        Caller must hold _lock.  Keeping accounting keyed by run id makes the
+        counters truthful even when stop races the final database write.
+        """
+        if run_id not in self._emergency_runs or run_id in self._emergency_accounted:
+            return
+        self._emergency_accounted.add(run_id)
+        if success:
+            self._emergency_finished += 1
+        else:
+            self._emergency_failed += 1
 
     @property
     def stopped(self) -> bool:
         return self._stop_all.is_set()
+
+    def status_snapshot(self) -> dict[str, int | bool]:
+        """Return a lock-consistent view of cooperative stop progress."""
+        with self._lock:
+            starting = set(self._starting)
+            running = set(self._running)
+            active = set(self._tokens)
+            return {
+                "emergency_stop_requested": self._stop_all.is_set(),
+                "active_count": len(active),
+                "starting_count": len(active & starting),
+                "running_count": len(active & running),
+                "queued_count": len(active - starting - running),
+                "emergency_total": self._emergency_total,
+                "emergency_finished": self._emergency_finished,
+                "emergency_failed": self._emergency_failed,
+            }
 
     def start_local(self, name: str, worker: Worker) -> str:
         return self._start(name, worker, None, None)
@@ -63,10 +103,12 @@ class JobManager:
         # allowed to call stop() while it owns a database transaction.
         try:
             self.database.create_run(run_id, name, target, capability_id)
-        except Exception:
+        except Exception as exc:
             with self._lock:
                 self._tokens.pop(run_id, None)
                 self._starting.pop(run_id, None)
+                self._finish_errors[run_id] = exc
+                self._record_emergency_result_locked(run_id, success=False)
                 self._starting_condition.notify_all()
             raise
 
@@ -79,9 +121,17 @@ class JobManager:
                 self._starting.pop(run_id, None)
                 self._starting_condition.notify_all()
         if stopped_during_create:
-            # Deliberately do not hide a persistence failure here: returning a
-            # run id would falsely imply that its terminal state was recorded.
-            self.database.finish_run(run_id, "cancelled", "تم الإيقاف أثناء إنشاء المهمة")
+            # Count completion only after the terminal state is stored. A
+            # persistence failure is retained and propagated to the starter.
+            try:
+                self.database.finish_run(run_id, "cancelled", "تم الإيقاف أثناء إنشاء المهمة")
+            except Exception as exc:
+                with self._lock:
+                    self._finish_errors[run_id] = exc
+                    self._record_emergency_result_locked(run_id, success=False)
+                raise
+            with self._lock:
+                self._record_emergency_result_locked(run_id, success=True)
             return run_id
 
         def invoke() -> None:
@@ -106,7 +156,13 @@ class JobManager:
                     # a successful completion, while always releasing state.
                     with self._lock:
                         self._finish_errors[run_id] = exc
+                        self._record_emergency_result_locked(run_id, success=False)
                     raise
+                else:
+                    with self._lock:
+                        # Ending the worker is not an emergency completion
+                        # unless its terminal database state was stored.
+                        self._record_emergency_result_locked(run_id, success=True)
                 finally:
                     with self._lock:
                         self._running.pop(run_id, None)
@@ -116,7 +172,7 @@ class JobManager:
 
         try:
             future = self._executor.submit(invoke)
-        except Exception:
+        except Exception as submit_exc:
             with self._lock:
                 self._tokens.pop(run_id, None)
                 self._futures.pop(run_id, None)
@@ -124,9 +180,14 @@ class JobManager:
                 self._starting_condition.notify_all()
             try:
                 self.database.finish_run(run_id, "failed", "تعذر جدولة المهمة")
-            except Exception:
-                pass
-            raise
+            except Exception as finish_exc:
+                with self._lock:
+                    self._finish_errors[run_id] = finish_exc
+                    self._record_emergency_result_locked(run_id, success=False)
+                raise finish_exc from submit_exc
+            with self._lock:
+                self._record_emergency_result_locked(run_id, success=True)
+            raise submit_exc
 
         # The worker may finish before submit() returns. Install the future
         # only while the token still exists; otherwise invoke already released it.
@@ -152,6 +213,12 @@ class JobManager:
 
     def emergency_stop(self) -> int:
         with self._lock:
+            if not self._stop_all.is_set():
+                self._emergency_runs = set(self._tokens)
+                self._emergency_accounted.clear()
+                self._emergency_total = len(self._emergency_runs)
+                self._emergency_finished = 0
+                self._emergency_failed = 0
             self._stop_all.set()
             for token in self._tokens.values():
                 token.set()
@@ -163,7 +230,11 @@ class JobManager:
                 raise RuntimeError("لا يمكن إعادة الضبط بعد إغلاق مدير المهام")
             if self._tokens or any(not future.done() for future in self._futures.values()):
                 raise RuntimeError("لا يمكن إعادة الضبط بينما توجد مهام نشطة")
+            if self._emergency_failed:
+                raise RuntimeError("لا يمكن إعادة الضبط؛ فشل حفظ الحالة النهائية لمهمة الإيقاف")
             self._stop_all.clear()
+            self._emergency_runs.clear()
+            self._emergency_accounted.clear()
 
     def close(self) -> None:
         """Cancel cooperatively, reject new starts, and drain lifecycle state."""
