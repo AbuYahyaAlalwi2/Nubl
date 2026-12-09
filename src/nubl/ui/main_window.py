@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
@@ -58,6 +60,7 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._dashboard(), "لوحة المختبر")
         tabs.addTab(self._programs(), "البرامج والنطاق")
+        tabs.addTab(self._capabilities(), "التصاريح المحلية")
         tabs.addTab(self._evidence(), "الأدلة")
         tabs.addTab(self._security(), "الأمان والإعدادات")
         self.setCentralWidget(tabs)
@@ -205,6 +208,156 @@ class MainWindow(QMainWindow):
         self._refresh_programs()
         return page
 
+    def _capabilities(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        warning = QLabel(
+            "التصريح هنا سجل محلي تجريبي للمراجعة فقط، ولا يمنح تصريحاً قانونياً. "
+            "الإلغاء يسجل الحالة فقط ولا يوقف أي مهمة قائمة. الفحص الشبكي معطّل، "
+            "ولا يوجد تكامل يفتح فحصاً نشطاً أو ينفذه. لا تُقبل الفئات intrusive أو state-changing."
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet("background:#fff3cd; color:#664d03; padding:10px")
+        layout.addWidget(warning)
+        self.capability_table = QTableWidget(0, 7)
+        self.capability_table.setHorizontalHeaderLabels(
+            ["المعرّف", "البرنامج", "الفئة", "الحالة", "الاعتماد", "الفترة UTC", "النطاق/الإجراءات"]
+        )
+        self.capability_table.horizontalHeader().setStretchLastSection(True)
+        self.capability_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.capability_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.capability_table, 1)
+        buttons = QHBoxLayout()
+        create = QPushButton("إنشاء تصريح للمراجعة")
+        create.clicked.connect(self._create_capability)
+        buttons.addWidget(create)
+        approve = QPushButton("مراجعة واعتماد صريح")
+        approve.clicked.connect(self._approve_capability)
+        buttons.addWidget(approve)
+        revoke = QPushButton("إلغاء التصريح")
+        revoke.clicked.connect(self._revoke_capability)
+        buttons.addWidget(revoke)
+        refresh = QPushButton("تحديث")
+        refresh.clicked.connect(self._refresh_capabilities)
+        buttons.addWidget(refresh)
+        layout.addLayout(buttons)
+        self._refresh_capabilities()
+        return page
+
+    def _selected_capability_id(self) -> str | None:
+        row = self.capability_table.currentRow()
+        item = self.capability_table.item(row, 0) if row >= 0 else None
+        return item.text() if item else None
+
+    def _refresh_capabilities(self) -> None:
+        if not hasattr(self, "capability_table"):
+            return
+        programs = {item["id"]: item["name"] for item in self.db.list_programs()}
+        items = self.db.list_capabilities()
+        self.capability_table.setRowCount(len(items))
+        for row, item in enumerate(items):
+            period = f"{item['starts_at']} ← {item['expires_at']}"
+            scope = f"{', '.join(item['allowed_hosts'])} / {', '.join(item['allowed_actions'])}"
+            values = (item["id"], programs.get(item["program_id"], "غير معروف"), item["category"],
+                      "ملغى" if item["status"] == "revoked" else "نشط",
+                      "معتمد" if item["approved"] else "بانتظار الاعتماد", period, scope)
+            for col, value in enumerate(values):
+                self.capability_table.setItem(row, col, QTableWidgetItem(str(value)))
+
+    def _create_capability(self) -> None:
+        programs = self.db.list_programs()
+        if not programs:
+            QMessageBox.information(self, "أضف برنامجاً", "أنشئ برنامجاً أولاً قبل إنشاء تصريح محلي.")
+            return
+        labels = [f"{item['name']} (#{item['id']})" for item in programs]
+        selection, ok = QInputDialog.getItem(self, "البرنامج", "اختر البرنامج:", labels, 0, False)
+        if not ok:
+            return
+        program = programs[labels.index(selection)]
+        hosts, ok = QInputDialog.getText(self, "المضيفون المسموحون", "قائمة DNS مفصولة بفواصل (يدعم *.example.com):")
+        if not ok:
+            return
+        excluded, ok = QInputDialog.getText(self, "المضيفون المستثنون", "قائمة DNS مستثناة مفصولة بفواصل (اختياري):")
+        if not ok:
+            return
+        actions, ok = QInputDialog.getText(self, "الإجراءات", "قائمة إجراءات passive/active-safe مفصولة بفواصل:")
+        if not ok:
+            return
+        category, ok = QInputDialog.getItem(self, "الفئة", "الفئة المسموحة:", ["passive", "active-safe"], 0, False)
+        if not ok:
+            return
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        starts, ok = QInputDialog.getText(self, "بداية الفترة", "ISO-8601 مع منطقة زمنية:", text=now.isoformat())
+        if not ok:
+            return
+        expires, ok = QInputDialog.getText(self, "نهاية الفترة", "ISO-8601 مع منطقة زمنية:", text=(now + timedelta(days=1)).isoformat())
+        if not ok:
+            return
+        rate, ok = QInputDialog.getText(self, "حد المعدل", "max RPS (موجب):", text="1")
+        if not ok:
+            return
+        concurrency, ok = QInputDialog.getText(self, "حد التوازي", "max concurrency (عدد صحيح موجب):", text="1")
+        if not ok:
+            return
+        source, ok = QInputDialog.getText(self, "مصدر التصريح", "رابط مرجعي HTTP(S) فقط (لا يُفتح ولا يُتحقق من عموميته):", text=program.get("platform_url") or "")
+        if not ok:
+            return
+        try:
+            data = {
+                "id": f"local-{uuid.uuid4()}", "program_id": program["id"],
+                "allowed_hosts": [v.strip() for v in hosts.split(",") if v.strip()],
+                "excluded_hosts": [v.strip() for v in excluded.split(",") if v.strip()],
+                "allowed_actions": [v.strip() for v in actions.split(",") if v.strip()],
+                "category": category, "starts_at": starts.strip(), "expires_at": expires.strip(),
+                "max_rps": float(rate), "max_concurrency": int(concurrency), "source_url": source.strip(),
+                "approved": False, "status": "active",
+            }
+            self.db.create_capability(data)
+        except (TypeError, ValueError, OverflowError, sqlite3.IntegrityError) as exc:
+            QMessageBox.warning(self, "تعذر إنشاء التصريح", f"القيمة المدخلة غير صالحة: {exc}")
+            return
+        self._refresh_capabilities()
+        QMessageBox.information(self, "تم إنشاء التصريح", "أُنشئ التصريح محلياً بانتظار مراجعة واعتماد صريح. لا يمنح تصريحاً قانونياً.")
+
+    def _approve_capability(self) -> None:
+        capability_id = self._selected_capability_id()
+        if not capability_id:
+            QMessageBox.information(self, "اختر تصريحاً", "حدد تصريحاً للمراجعة أولاً.")
+            return
+        answer = QMessageBox.question(
+            self, "تأكيد الاعتماد المحلي",
+            "أؤكد أنني راجعت البرنامج والمضيفين والاستثناءات والإجراءات والفئة والفترة والحدود والمصدر. "
+            "هذا اعتماد محلي فقط ولا يمنح تصريحاً قانونياً أو يفعّل الفحص الشبكي.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            changed = self.db.approve_capability(capability_id)
+        except (TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "رُفض الاعتماد", str(exc))
+            return
+        if not changed:
+            QMessageBox.warning(self, "تعذر الاعتماد", "التصريح غير موجود أو معتمد/ملغى بالفعل.")
+        self._refresh_capabilities()
+
+    def _revoke_capability(self) -> None:
+        capability_id = self._selected_capability_id()
+        if not capability_id:
+            QMessageBox.information(self, "اختر تصريحاً", "حدد تصريحاً للإلغاء أولاً.")
+            return
+        answer = QMessageBox.question(
+            self, "تأكيد الإلغاء",
+            "سيُسجل إلغاء التصريح في السجل المحلي التجريبي فقط. لا يوقف هذا الإجراء أي مهمة قائمة، "
+            "ولا يفتح فحصاً نشطاً أو ينفذه. متابعة؟",
+                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                      QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.db.revoke_capability(capability_id)
+        self._refresh_capabilities()
+
     def _evidence(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -244,6 +397,7 @@ class MainWindow(QMainWindow):
             "• نص السياسة المستورد يحفظ محلياً دون تشفير؛ استورد السياسات العامة فقط.",
             "• استخراج أسماء النطاقات يعطي مرشحات تحتاج مراجعة، ولا ينشئ تصريحاً.",
             "• التصاريح يجب أن تكون معتمدة وصالحة ومحددة الأصول والإجراءات.",
+            "• إلغاء التصريح سجل محلي تجريبي فقط؛ لا يوقف أي مهمة قائمة ولا يفتح فحصاً نشطاً.",
             "• لا توجد مفاتيح API أو كلمات مرور محفوظة في قاعدة البيانات.",
             "• الإيقاف الطارئ يوقف المهام التعاونية؛ لا يقتل عملية نظام قسراً.",
         ):
