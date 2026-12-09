@@ -177,6 +177,41 @@ def test_collect_unsupported_platform_returns_safe_partial_snapshot():
     assert snapshot.backend == "unsupported-darwin"
 
 
+def test_linux_process_collection_does_not_stop_before_late_large_process(monkeypatch):
+    entries = [str(pid) for pid in range(1, 8)]
+    monkeypatch.setattr(resources.os, "listdir", lambda path: entries)
+
+    def fake_read_text(self, **_kwargs):
+        pid = int(self.parent.name)
+        rss = 1 if pid != 7 else 10_000
+        return f"Name:\tprocess-{pid}\nVmRSS:\t{rss} kB\n"
+
+    monkeypatch.setattr(resources.Path, "read_text", fake_read_text)
+
+    result = resources._linux_processes(2)
+
+    assert result == [
+        resources.ProcessInfo(7, "process-7", 10_000 * 1024),
+        resources.ProcessInfo(1, "process-1", 1024),
+    ]
+
+
+def test_linux_process_collection_keeps_limit_and_handles_proc_races(monkeypatch):
+    entries = ["1", "2", "3", "not-a-pid"]
+    monkeypatch.setattr(resources.os, "listdir", lambda path: entries)
+
+    def fake_read_text(self, **_kwargs):
+        if self.parent.name == "2":
+            raise FileNotFoundError(self)
+        if self.parent.name == "3":
+            return "Name:\tbroken\nVmRSS:\tbad kB\n"
+        return "Name:\tvalid\nVmRSS:\t4 kB\n"
+
+    monkeypatch.setattr(resources.Path, "read_text", fake_read_text)
+
+    assert resources._linux_processes(1) == [resources.ProcessInfo(1, "valid", 4096)]
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows APIs")
 def test_native_windows_resource_apis_return_real_metrics():
     snapshot = resources.collect_snapshot()
