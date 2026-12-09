@@ -88,10 +88,10 @@ def _windows_memory() -> MemoryStats | None:
 
     class _MemoryStatus(ctypes.Structure):
         _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
-                    ("ullTotalPhys", wintypes.ULONGLONG), ("ullAvailPhys", wintypes.ULONGLONG),
-                    ("ullTotalPageFile", wintypes.ULONGLONG), ("ullAvailPageFile", wintypes.ULONGLONG),
-                    ("ullTotalVirtual", wintypes.ULONGLONG), ("ullAvailVirtual", wintypes.ULONGLONG),
-                    ("ullAvailExtendedVirtual", wintypes.ULONGLONG)]
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
 
     status = _MemoryStatus()
     status.dwLength = ctypes.sizeof(status)
