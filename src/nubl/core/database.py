@@ -7,6 +7,7 @@ import math
 import sqlite3
 import threading
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
@@ -17,6 +18,7 @@ from .scope_errors import ScopeDenied
 
 
 _CAPABILITY_CATEGORIES = {"passive", "active-safe", "intrusive", "state-changing"}
+_MAX_EVIDENCE_LIST_LIMIT = 10_000
 
 
 def _validate_capability_input(data: dict[str, Any]) -> None:
@@ -185,6 +187,28 @@ CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True)
+class EvidencePage:
+    """One live page of evidence metadata, not a durable database snapshot."""
+
+    items: list[dict[str, Any]]
+    total: int
+    page: int
+    page_size: int
+
+    @property
+    def page_count(self) -> int:
+        return max(1, math.ceil(self.total / self.page_size))
+
+    @property
+    def has_previous(self) -> bool:
+        return self.page > 1
+
+    @property
+    def has_next(self) -> bool:
+        return self.page < self.page_count
 
 
 class Database:
@@ -478,10 +502,63 @@ class Database:
             conn.execute("INSERT INTO audit_log(event_type,subject_id,detail_json,created_at) VALUES(?,?,?,?)",
                          ("evidence.ingested", item["id"], json.dumps({"sha256": item["sha256"], "kind": item["kind"]}), utc_now()))
 
-    def list_evidence(self, limit: int = 100) -> list[dict[str, Any]]:
+    @staticmethod
+    def _validate_evidence_page_value(value: Any, name: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+        if value > _MAX_EVIDENCE_LIST_LIMIT:
+            raise ValueError(f"{name} must be at most {_MAX_EVIDENCE_LIST_LIMIT}")
+        return value
+
+    def list_evidence_page(self, page: int = 1, page_size: int = 100) -> EvidencePage:
+        """Return one live metadata page; concurrent writes can move later pages.
+
+        The count and rows are produced by one SQL statement where possible. This
+        is deliberately not advertised as a snapshot: callers must refresh after
+        additions/deletions and should expect a page to change between requests.
+        """
+        page = self._validate_evidence_page_value(page, "page")
+        page_size = self._validate_evidence_page_value(page_size, "page_size")
+        offset = (page - 1) * page_size
+        columns = (
+            "id, program_id, asset_host, kind, source_url, captured_at, "
+            "tool_name, tool_version, capability_id, sha256, file_path, "
+            "sensitivity, metadata_json"
+        )
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM evidence ORDER BY captured_at DESC LIMIT ?", (limit,)).fetchall()
-            items = [dict(row) for row in rows]
-            for item in items:
-                item["metadata"] = json.loads(item.pop("metadata_json"))
-            return items
+            rows = self._conn.execute(
+                f"SELECT {columns}, COUNT(*) OVER() AS total_count "
+                "FROM evidence ORDER BY captured_at DESC, id ASC LIMIT ? OFFSET ?",
+                (page_size, offset),
+            ).fetchall()
+            if rows:
+                total = int(rows[0]["total_count"])
+            else:
+                # An empty page may be caused by a concurrent delete. This count
+                # is advisory and is intentionally re-read by the UI on refresh.
+                total = int(self._conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0])
+            items = []
+            for row in rows:
+                item = dict(row)
+                item.pop("total_count", None)
+                try:
+                    item["metadata"] = json.loads(item.pop("metadata_json"))
+                except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"metadata_json غير صالح للدليل {item['id']}") from exc
+                items.append(item)
+            return EvidencePage(items, total, page, page_size)
+
+    def list_evidence(self, limit: int = 100, *, page: int = 1,
+                      page_size: int | None = None) -> list[dict[str, Any]]:
+        """Return a bounded metadata-only evidence index.
+
+        SQLite treats a negative ``LIMIT`` as unlimited. Rejecting it here
+        keeps callers from accidentally materialising the whole evidence
+        table before a downstream comparison applies its own limits.
+        """
+        if page_size is not None:
+            limit = page_size
+        if (isinstance(limit, bool) or not isinstance(limit, int)
+                or not 1 <= limit <= _MAX_EVIDENCE_LIST_LIMIT):
+            raise ValueError(f"limit must be an integer between 1 and {_MAX_EVIDENCE_LIST_LIMIT}")
+        return self.list_evidence_page(page=page, page_size=limit).items
