@@ -21,9 +21,17 @@ class JobManager:
         self._max_workers = max_workers
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="nubl-job")
         self._lock = threading.RLock()
+        self._starting_condition = threading.Condition(self._lock)
         self._stop_all = threading.Event()
+        self._closed = False
         self._tokens: dict[str, threading.Event] = {}
         self._futures: dict[str, Future] = {}
+        self._starting: dict[str, int] = {}
+        # This is the authoritative worker lifecycle.  ThreadPoolExecutor's
+        # private _threads set is updated after a thread starts and is therefore
+        # not a safe way to decide whether close() is being called by a worker.
+        self._running: dict[str, int] = {}
+        self._finish_errors: dict[str, BaseException] = {}
 
     @property
     def stopped(self) -> bool:
@@ -38,36 +46,101 @@ class JobManager:
 
     def _start(self, name: str, worker: Worker, target: str | None, capability_id: str | None) -> str:
         with self._lock:
+            if self._closed:
+                raise RuntimeError("مدير المهام مغلق")
             if self._stop_all.is_set():
                 raise RuntimeError("الإيقاف الطارئ مفعّل؛ أعد ضبطه يدوياً قبل بدء مهمة")
-            if len(self._futures) >= self._max_workers:
+            # Tokens reserve a slot before the database call, which happens
+            # outside _lock; counting only futures would admit excess starters.
+            if len(self._tokens) >= self._max_workers:
                 raise RuntimeError("تم بلوغ حد التزامن المحلي")
             run_id = str(uuid.uuid4())
             token = threading.Event()
             self._tokens[run_id] = token
-            self.database.create_run(run_id, name, target, capability_id)
+            self._starting[run_id] = threading.get_ident()
 
-            def invoke() -> None:
-                status, detail = "completed", ""
-                try:
+        # Never hold _lock while entering Database.transaction(). A worker is
+        # allowed to call stop() while it owns a database transaction.
+        try:
+            self.database.create_run(run_id, name, target, capability_id)
+        except Exception:
+            with self._lock:
+                self._tokens.pop(run_id, None)
+                self._starting.pop(run_id, None)
+                self._starting_condition.notify_all()
+            raise
+
+        # close() can be called re-entrantly by create_run().  Do not submit
+        # after shutdown; finish the already-created audit row instead.
+        with self._lock:
+            stopped_during_create = self._closed or self._stop_all.is_set()
+            if stopped_during_create:
+                self._tokens.pop(run_id, None)
+                self._starting.pop(run_id, None)
+                self._starting_condition.notify_all()
+        if stopped_during_create:
+            # Deliberately do not hide a persistence failure here: returning a
+            # run id would falsely imply that its terminal state was recorded.
+            self.database.finish_run(run_id, "cancelled", "تم الإيقاف أثناء إنشاء المهمة")
+            return run_id
+
+        def invoke() -> None:
+            status, detail = "completed", ""
+            with self._lock:
+                self._running[run_id] = threading.get_ident()
+            try:
+                if token.is_set() or self._stop_all.is_set():
+                    status = "cancelled"
+                else:
+                    result = worker(token)
+                    detail = str(result) if result else ""
                     if token.is_set() or self._stop_all.is_set():
                         status = "cancelled"
-                    else:
-                        result = worker(token)
-                        detail = str(result) if result else ""
-                        if token.is_set() or self._stop_all.is_set():
-                            status = "cancelled"
-                except Exception as exc:  # keep task failures in the audit trail
-                    status, detail = "failed", f"{type(exc).__name__}: {exc}"
-                finally:
+            except Exception as exc:  # keep task failures in the audit trail
+                status, detail = "failed", f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
                     self.database.finish_run(run_id, status, detail)
+                except Exception as exc:
+                    # Let the Future carry the exception instead of presenting
+                    # a successful completion, while always releasing state.
                     with self._lock:
+                        self._finish_errors[run_id] = exc
+                    raise
+                finally:
+                    with self._lock:
+                        self._running.pop(run_id, None)
                         self._tokens.pop(run_id, None)
                         self._futures.pop(run_id, None)
+                        self._starting_condition.notify_all()
 
+        try:
             future = self._executor.submit(invoke)
-            self._futures[run_id] = future
-            return run_id
+        except Exception:
+            with self._lock:
+                self._tokens.pop(run_id, None)
+                self._futures.pop(run_id, None)
+                self._starting.pop(run_id, None)
+                self._starting_condition.notify_all()
+            try:
+                self.database.finish_run(run_id, "failed", "تعذر جدولة المهمة")
+            except Exception:
+                pass
+            raise
+
+        # The worker may finish before submit() returns. Install the future
+        # only while the token still exists; otherwise invoke already released it.
+        with self._lock:
+            if run_id in self._tokens:
+                self._futures[run_id] = future
+                if future.done():
+                    self._futures.pop(run_id, None)
+            self._starting.pop(run_id, None)
+            self._starting_condition.notify_all()
+            should_shutdown = self._closed and not self._starting and not self._running
+        if should_shutdown:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        return run_id
 
     def stop(self, run_id: str) -> bool:
         with self._lock:
@@ -86,10 +159,25 @@ class JobManager:
 
     def reset_emergency_stop(self) -> None:
         with self._lock:
-            if any(not future.done() for future in self._futures.values()):
+            if self._closed:
+                raise RuntimeError("لا يمكن إعادة الضبط بعد إغلاق مدير المهام")
+            if self._tokens or any(not future.done() for future in self._futures.values()):
                 raise RuntimeError("لا يمكن إعادة الضبط بينما توجد مهام نشطة")
             self._stop_all.clear()
 
     def close(self) -> None:
-        self.emergency_stop()
+        """Cancel cooperatively, reject new starts, and drain lifecycle state."""
+        current_ident = threading.get_ident()
+        with self._lock:
+            self._closed = True
+            self._stop_all.set()
+            for token in self._tokens.values():
+                token.set()
+            # A worker can close its manager.  It must not wait for the starter
+            # that is still returning from submit(), or that starter deadlocks.
+            if current_ident in self._running.values():
+                return
+            while any(owner != current_ident for owner in self._starting.values()):
+                self._starting_condition.wait()
+
         self._executor.shutdown(wait=True, cancel_futures=True)
