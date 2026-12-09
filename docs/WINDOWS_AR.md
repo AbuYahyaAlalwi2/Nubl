@@ -48,11 +48,11 @@ python -m pytest -q
 
 ## ما تم التحقق منه
 
-نجح Windows Actions run **#13** للـcommit `19bb646` في تشغيل 149 اختباراً مع تحذير ZIP متوقع، وبناء ملف EXE، وفحص تهيئة Qt event loop و`MainWindow`. رُفع artifact باسم `Nubl-Windows-Python311` بحجم 250MB.
+نجح Windows Actions run **#23** للـcommit `0fc80b8` بتاريخ 9 ديسمبر في تشغيل 213 اختباراً مع تحذير واحد هو تحذير ZIP الاختباري، باستخدام Python 3.11.9، ثم بناء Windows وفحص smoke. رُفع artifact باسم `Nubl-Windows-Python311` بحجم 250MB وبـdigest ‏`sha256:5ce717a9672904b2d3e27234eb9509d77baf15f8c6279efaa799581faabf4554`.
 
-[سجل التشغيل](https://github.com/AbuYahyaAlalwi2/Nubl/actions/runs/48194562754)
+[سجل التشغيل](https://github.com/AbuYahyaAlalwi2/Nubl/actions/runs/48198377882)
 
-هذه النتيجة لا تثبت Windows 10، ولا قابلية النقل، ولا تجربة UI كاملة، ولا نجاح CI على commits لاحقة. كما لا تثبت فحصاً نشطاً أو اكتمال المنتج. لا ينبغي اعتبار نتيجة Linux دليلاً على تشغيل Windows خارج ما تحقق في هذا التشغيل.
+هذه النتيجة لا تثبت Windows 10، ولا قابلية النقل، ولا تجربة UI كاملة، ولا نجاح CI على commits لاحقة. الاختبارات المحلية لا تُعد نتيجة بعيدة للتغييرات غير المرفوعة. كما لا تثبت فحصاً نشطاً أو اكتمال المنتج. لا ينبغي اعتبار نتيجة Linux دليلاً على تشغيل Windows خارج ما تحقق في هذا التشغيل.
 
 ## حدود هذه الإضافة
 
