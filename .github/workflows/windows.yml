@@ -48,6 +48,10 @@ jobs:
           }
           Get-Item "$env:GITHUB_WORKSPACE\dist\Nubl.exe" | Select-Object FullName, Length
 
+      - name: Run packaged Windows smoke test
+        shell: pwsh
+        run: .\scripts\windows_smoke.ps1 -Executable "$env:GITHUB_WORKSPACE\dist\Nubl.exe"
+
       - name: Upload Windows executable artifact
         uses: actions/upload-artifact@v4
         with:
