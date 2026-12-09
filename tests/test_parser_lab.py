@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from nubl.core.parser_lab import (
+    MAX_CASES,
     MAX_FIELD_BYTES,
     MAX_INPUT_BYTES,
     MAX_RECORDS,
@@ -80,6 +81,11 @@ class ParserDifferentialLabTests(unittest.TestCase):
             report = run_differential(cases)
         self.assertEqual([case.case_id for case in report.cases], ["b", "a"])
         self.assertEqual(report.disputed, 0)
+
+    def test_case_count_is_bounded(self):
+        cases = tuple((f"case-{index}", b"key=value") for index in range(MAX_CASES + 1))
+        with self.assertRaisesRegex(ValueError, "تجاوز الحد"):
+            run_differential(cases)
 
 
 if __name__ == "__main__":
