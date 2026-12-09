@@ -23,3 +23,11 @@ def test_packaging_uses_pep639_and_includes_license_file() -> None:
     assert project["license-files"] == ["LICENSE"]
     assert project["requires-python"] == ">=3.10"
     assert (ROOT / "LICENSE").is_file()
+
+
+def test_qt_dependency_does_not_automatically_move_past_windows_10_support() -> None:
+    # Qt documents 6.12 as the last version supporting Windows 10.
+    # This ceiling is not evidence that Nubl has been tested on Windows 10.
+    with (ROOT / "pyproject.toml").open("rb") as pyproject_file:
+        config = tomllib.load(pyproject_file)
+    assert "PySide6>=6.6,<6.13" in config["project"]["dependencies"]
