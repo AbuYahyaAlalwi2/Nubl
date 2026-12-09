@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import gc
 import os
 import pathlib
 import subprocess
@@ -11,12 +12,21 @@ import tempfile
 import unittest
 from types import SimpleNamespace
 
+_SANDBOX_SRC = pathlib.Path(__file__).parents[1] / "sandbox" / "src"
+if str(_SANDBOX_SRC) not in sys.path:
+    sys.path.insert(0, str(_SANDBOX_SRC))
+
+from nubl.core import windows_job_process as wjp
+
 from nubl.core.windows_job_process import (
     WindowsJobProcess,
     WindowsJobProcessCloseError,
     WindowsJobProcessStartError,
+    WindowsJobProcessCapacityError,
     WindowsJobProcessUnavailable,
     WindowsJobProcessWaitError,
+    StartupCleanupRegistry,
+    _StartupCleanupOwner,
     _IO_COUNTERS,
     _JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     _NativeApi,
@@ -103,6 +113,161 @@ class FakeApi:
 
 
 class WindowsJobProcessInjectionTests(unittest.TestCase):
+    def test_startup_owner_retry_is_serialized_and_closes_each_handle_once(self):
+        entered_close = threading.Event()
+        release_close = threading.Event()
+
+        class BlockingCloseApi(FakeApi):
+            def close_handle(self, handle):
+                if handle == "process" and not entered_close.is_set():
+                    entered_close.set()
+                    self.events.append(("close", handle))
+                    self.assert_release = release_close
+                    if not release_close.wait(2):
+                        raise AssertionError("test did not release first cleanup")
+                    self.closed.append(handle)
+                    return
+                super().close_handle(handle)
+
+        api = BlockingCloseApi()
+        owner = _StartupCleanupOwner(api, None, "process", None)
+        results = []
+        first = threading.Thread(target=lambda: results.append(owner.retry_cleanup(0)))
+        second = threading.Thread(target=lambda: results.append(owner.retry_cleanup(0)))
+        first.start()
+        self.assertTrue(entered_close.wait(1))
+        second.start()
+        time.sleep(0.02)
+        self.assertEqual([event for event in api.events if event == ("close", "process")], [("close", "process")])
+        release_close.set()
+        first.join(2)
+        second.join(2)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(api.closed, ["process"])
+        self.assertEqual(results[-1], ((), ()))
+
+    def test_baseexception_at_each_startup_stage_preserves_original_and_capacity(self):
+        stages = (
+            "create_job", "configure_job_kill_on_close",
+            "create_process_suspended", "assign_process", "resume_thread",
+        )
+        for stage in stages:
+            class StageApi(FakeApi):
+                def _inject(self, name):
+                    if name == stage:
+                        raise KeyboardInterrupt(stage)
+
+                def create_job(self):
+                    self._inject("create_job")
+                    return super().create_job()
+
+                def configure_job_kill_on_close(self, job):
+                    self._inject("configure_job_kill_on_close")
+                    return super().configure_job_kill_on_close(job)
+
+                def create_process_suspended(self, command_line, cwd, env):
+                    self._inject("create_process_suspended")
+                    return super().create_process_suspended(command_line, cwd, env)
+
+                def assign_process(self, job, process):
+                    self._inject("assign_process")
+                    return super().assign_process(job, process)
+
+                def resume_thread(self, thread):
+                    self._inject("resume_thread")
+                    return super().resume_thread(thread)
+
+            api = StageApi()
+            before = wjp.startup_cleanup_registry.reserved_count
+            with self.subTest(stage=stage), self.assertRaises(WindowsJobProcessStartError) as raised:
+                WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+            error = raised.exception
+            self.assertIsInstance(error.original_error, KeyboardInterrupt)
+            self.assertIs(error.__cause__, error.original_error)
+            self.assertEqual(wjp.startup_cleanup_registry.reserved_count, before)
+            self.assertEqual(error.unclosed_handles, ())
+
+    def test_baseexception_resume_cleanup_owner_survives_gc_and_retries(self):
+        class ResumeInterruptApi(FakeApi):
+            def __init__(self):
+                super().__init__()
+                self.close_interrupt_once = True
+
+            def resume_thread(self, thread):
+                super().resume_thread(thread)
+                raise KeyboardInterrupt("resume")
+
+            def close_handle(self, handle):
+                if handle == "job" and self.close_interrupt_once:
+                    self.close_interrupt_once = False
+                    raise KeyboardInterrupt("cleanup close")
+                return super().close_handle(handle)
+
+        api = ResumeInterruptApi()
+        with self.assertRaises(WindowsJobProcessStartError) as raised:
+            WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        error = raised.exception
+        self.assertIsInstance(error.original_error, KeyboardInterrupt)
+        self.assertIsNotNone(error.cleanup_owner)
+        owner = error.cleanup_owner
+        token = error.cleanup_id
+        self.assertIn("job", [name for name, _ in error.cleanup_errors])
+        self.assertEqual(error.unclosed_handles, (("job", "job"),))
+        del owner
+        gc.collect()
+        self.assertIsNotNone(token)
+        self.assertIn(token, dict(wjp.startup_cleanup_registry.snapshot()))
+        self.assertEqual(error.retry_cleanup(), ())
+        self.assertNotIn(token, dict(wjp.startup_cleanup_registry.snapshot()))
+
+    def test_baseexception_cleanup_is_recorded_and_owner_retries_without_losing_original(self):
+        class CleanupInterruptApi(FakeApi):
+            def __init__(self):
+                super().__init__(assignment_fails=True)
+                self.interrupt_once = True
+
+            def terminate_process(self, process, exit_code):
+                if self.interrupt_once:
+                    self.interrupt_once = False
+                    raise KeyboardInterrupt("cleanup terminate")
+                return super().terminate_process(process, exit_code)
+
+        api = CleanupInterruptApi()
+        with self.assertRaises(WindowsJobProcessStartError) as raised:
+            WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        error = raised.exception
+        self.assertIsInstance(error.original_error, OSError)
+        self.assertIs(error.__cause__, error.original_error)
+        self.assertIn("terminate_process", [name for name, _ in error.cleanup_errors])
+        self.assertEqual(error.unclosed_handles, (("process", "process"),))
+        self.assertIs(error.cleanup_owner, error.cleanup_owner)
+        self.assertEqual(error.retry_cleanup(), ())
+        self.assertEqual(error.unclosed_handles, ())
+        self.assertEqual(wjp.startup_cleanup_registry.reserved_count, 0)
+
+    def test_baseexception_close_failure_is_retained_until_retry(self):
+        class CloseInterruptApi(FakeApi):
+            def __init__(self):
+                super().__init__(assignment_fails=True)
+                self.interrupt_once = True
+
+            def close_handle(self, handle):
+                if handle == "job" and self.interrupt_once:
+                    self.interrupt_once = False
+                    raise KeyboardInterrupt("cleanup close")
+                return super().close_handle(handle)
+
+        api = CloseInterruptApi()
+        with self.assertRaises(WindowsJobProcessStartError) as raised:
+            WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        error = raised.exception
+        self.assertIsInstance(error.original_error, OSError)
+        self.assertIn("job", [name for name, _ in error.cleanup_errors])
+        self.assertEqual(error.unclosed_handles, (("job", "job"),))
+        self.assertEqual(error.retry_cleanup(), ())
+        self.assertEqual(api.closed, ["thread", "process", "job"])
+
+
     def test_suspended_root_is_assigned_before_resume(self):
         api = FakeApi()
         process = WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
@@ -142,6 +307,149 @@ class WindowsJobProcessInjectionTests(unittest.TestCase):
         self.assertEqual(raised.exception.unclosed_handles, (("process", "process"),))
         self.assertIn("terminate_process", [name for name, _ in raised.exception.cleanup_errors])
         self.assertNotIn("process", api.closed)
+
+    def test_startup_async_cleanup_closes_signalled_root_even_when_termination_races(self):
+        api = FakeApi(
+            assignment_fails=True,
+            process_terminate_fails=True,
+            process_terminate_failure_stops=True,
+        )
+        with self.assertRaises(WindowsJobProcessStartError) as raised:
+            WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        self.assertEqual(raised.exception.unclosed_handles, ())
+        self.assertEqual(raised.exception.cleanup_errors, ())
+        self.assertEqual(api.closed, ["thread", "process", "job"])
+
+    def test_startup_timeout_has_exception_owned_retryable_cleanup(self):
+        api = FakeApi(assignment_fails=True, wait_values=(False, True))
+        with self.assertRaises(WindowsJobProcessStartError) as raised:
+            WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        error = raised.exception
+        self.assertIsNotNone(error.cleanup_owner)
+        self.assertEqual(error.unclosed_handles, (("process", "process"),))
+        self.assertIn("wait_process", [name for name, _ in error.cleanup_errors])
+        self.assertEqual(api.closed, ["thread", "job"])
+
+        self.assertEqual(error.retry_cleanup(), ())
+        self.assertEqual(error.cleanup_errors, ())
+        self.assertEqual(api.closed, ["thread", "job", "process"])
+        self.assertEqual(
+            [event for event in api.events if isinstance(event, tuple) and event[0] == "close"],
+            [("close", "thread"), ("close", "job"), ("close", "process")],
+        )
+
+    def test_startup_retry_failure_keeps_owner_and_original_error(self):
+        api = FakeApi(assignment_fails=True, wait_values=(False, False))
+        with self.assertRaises(WindowsJobProcessStartError) as raised:
+            WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        error = raised.exception
+        original = error.original_error
+        self.assertEqual(error.retry_cleanup(), (("process", "process"),))
+        self.assertIs(error.original_error, original)
+        self.assertIn("wait_process", [name for name, _ in error.cleanup_errors])
+        self.assertEqual(api.closed, ["thread", "job"])
+
+    def test_registry_capacity_is_hard_and_owner_survives_gc_until_retry(self):
+        registry = StartupCleanupRegistry(capacity=1)
+        first = _StartupCleanupOwner(FakeApi(root_exits=True), None, "first", None)
+        first_token = registry.register(first)
+        with self.assertRaises(WindowsJobProcessCapacityError):
+            registry.register(_StartupCleanupOwner(FakeApi(), None, "second", None))
+        del first
+        gc.collect()
+        self.assertEqual(registry.snapshot(), ((first_token, (("process", "first"),)),))
+        self.assertEqual(registry.reserved_count, 1)
+        self.assertEqual(registry.retry(first_token, 0), ((), ()))
+        self.assertEqual(registry.reserved_count, 0)
+
+    def test_registry_discard_refuses_open_handles_until_retry_closes_them(self):
+        api = FakeApi()
+        registry = StartupCleanupRegistry(capacity=1)
+        owner = _StartupCleanupOwner(api, None, "process", None)
+        token = registry.register(owner)
+        self.assertFalse(registry.discard(token))
+        self.assertEqual(registry.snapshot(), ((token, (("process", "process"),)),))
+        self.assertEqual(registry.retry(token, 0), ((), ()))
+        self.assertFalse(registry.snapshot())
+        self.assertFalse(registry.discard(token))
+
+    def test_registry_retry_all_and_snapshot_are_safe_concurrently_and_keep_failures(self):
+        class FailingCloseApi(FakeApi):
+            def close_handle(self, handle):
+                super().close_handle(handle)
+                raise OSError("close failed")
+
+        registry = StartupCleanupRegistry(capacity=2)
+        failing_owner = _StartupCleanupOwner(FailingCloseApi(), None, "bad", None)
+        # FakeApi models a signalled process handle specifically as "process".
+        good_owner = _StartupCleanupOwner(FakeApi(), None, "process", None)
+        failing_token = registry.register(failing_owner)
+        good_token = registry.register(good_owner)
+        results = []
+        errors = []
+
+        def retry():
+            try:
+                results.append(registry.retry_all(0))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=retry) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        while any(thread.is_alive() for thread in threads):
+            try:
+                registry.snapshot()
+            except Exception as exc:
+                errors.append(exc)
+        for thread in threads:
+            thread.join(2)
+        self.assertFalse(errors)
+        self.assertTrue(results)
+        self.assertTrue(all(failing_token in result for result in results))
+        self.assertTrue(any(result[failing_token][0] for result in results))
+        self.assertTrue(any(good_token not in result or result[good_token] == ((), ()) for result in results))
+        registry.retry_all(0)
+        self.assertEqual(registry.snapshot(), ((failing_token, (("process", "bad"),)),))
+
+    def test_start_rejects_at_capacity_before_any_native_resource(self):
+        registry = StartupCleanupRegistry(capacity=1)
+        held = registry.reserve()
+        previous = wjp.startup_cleanup_registry
+        wjp.startup_cleanup_registry = registry
+        api = FakeApi()
+        try:
+            with self.assertRaises(WindowsJobProcessCapacityError):
+                WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+            self.assertEqual(api.events, [])
+            self.assertEqual(registry.reserved_count, 1)
+        finally:
+            wjp.startup_cleanup_registry = previous
+            registry.release(held)
+
+    def test_concurrent_reservations_never_exceed_capacity(self):
+        registry = StartupCleanupRegistry(capacity=2)
+        barrier = threading.Barrier(8)
+        tokens, rejected = [], []
+        lock = threading.Lock()
+
+        def reserve_once():
+            barrier.wait()
+            try:
+                token = registry.reserve()
+            except WindowsJobProcessCapacityError:
+                with lock: rejected.append(True)
+            else:
+                with lock: tokens.append(token)
+
+        threads = [threading.Thread(target=reserve_once) for _ in range(8)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(2)
+        self.assertEqual(len(tokens), 2)
+        self.assertEqual(len(rejected), 6)
+        self.assertEqual(registry.reserved_count, 2)
+        for token in tokens: registry.release(token)
+        self.assertEqual(registry.reserved_count, 0)
 
     def test_stop_requires_observed_empty_job(self):
         api = FakeApi(active_values=(1, 1, 1))
@@ -242,6 +550,39 @@ class WindowsJobProcessInjectionTests(unittest.TestCase):
             [event for event in api.events if isinstance(event, tuple) and event[0] == "terminate_process"],
             [("terminate_process", "process", 1), ("terminate_process", "process", 1)],
         )
+
+    def test_timeout_then_root_signal_releases_process_without_claiming_empty_job(self):
+        api = FakeApi(active_values=(1,), wait_values=(False, True), process_terminate_failures=1)
+        process = WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        report = process.stop(timeout=0)
+        self.assertTrue(report.terminate_requested)
+        self.assertTrue(report.terminate_delivered)
+        self.assertTrue(report.uncertain)
+        self.assertIsNone(process._job)
+        self.assertEqual(process._process, "process")
+
+        process.close()
+        self.assertTrue(process._closed)
+        self.assertEqual(api.closed, ["thread", "job", "process"])
+
+    def test_root_signal_before_stop_keeps_root_exit_distinct_from_job_observation(self):
+        api = FakeApi(root_exits=True)
+        process = WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        self.assertTrue(process.wait(0))
+        self.assertTrue(process.root_exited)
+        report = process.stop(timeout=0)
+        self.assertTrue(report.terminate_requested)
+        self.assertTrue(report.root_exited)
+        self.assertEqual(report.active_count, 0)
+        self.assertTrue(report.all_processes_observed_stopped)
+
+    def test_uncertain_report_marks_request_not_delivery(self):
+        api = FakeApi(terminate_fails=True)
+        process = WindowsJobProcess.start(["python", "-c", "pass"], _api=api)
+        report = process.stop(timeout=0)
+        self.assertTrue(report.terminate_requested)
+        self.assertFalse(report.terminate_delivered)
+        self.assertTrue(report.uncertain)
 
     def test_stop_reports_observed_active_zero(self):
         api = FakeApi()
