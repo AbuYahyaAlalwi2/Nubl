@@ -25,7 +25,9 @@ from nubl.core.finding_promotion import FindingPromotionService, PromotionError
 from nubl.core.jobs import JobManager
 from nubl.core.policy_diff import compare_policy_texts
 from nubl.core.policies import extract_scope_candidates
+from nubl.core.report_export import ReportExportError, build_local_report
 from nubl.core.system_resources import ResourceSnapshot, collect_snapshot
+from nubl.ui.report_manifest_dialog import ReportManifestDialog
 
 
 class _ResourceState:
@@ -490,6 +492,9 @@ class MainWindow(QMainWindow):
         save = QPushButton("حفظ النتيجة")
         save.clicked.connect(self._save_feedback_outcome)
         controls.addWidget(save)
+        preview = QPushButton("معاينة فهرس metadata للمرشح")
+        preview.clicked.connect(self._preview_report_manifest)
+        controls.addWidget(preview)
         refresh = QPushButton("تحديث السجل")
         refresh.clicked.connect(self._refresh_feedback_outcomes)
         controls.addWidget(refresh)
@@ -576,6 +581,43 @@ class MainWindow(QMainWindow):
             return
         self.feedback_note_edit.clear()
         QMessageBox.information(self, "تم حفظ النتيجة", "أُضيفت النتيجة إلى السجل append-only محلياً.")
+
+    def _preview_report_manifest(self) -> None:
+        """Preview a candidate metadata manifest without writing or submitting it."""
+        try:
+            program = self._selected_program()
+            if not program:
+                QMessageBox.information(self, "اختر برنامجاً", "حدد البرنامج والـfinding أولاً.")
+                return
+            finding_id = self._selected_feedback_finding_id()
+            if not finding_id:
+                QMessageBox.information(self, "اختر finding", "حدد finding أولاً لإنشاء المعاينة.")
+                return
+            provenance = self.finding_promotion_service.get_provenance(finding_id)
+            if provenance is None:
+                raise ReportExportError("finding غير موجود أو بلا provenance")
+            if provenance.get("program_id") != program["id"]:
+                raise ReportExportError("finding لا ينتمي إلى البرنامج المحدد")
+            evidence = provenance.get("evidence")
+            if not isinstance(evidence, list) or not evidence:
+                raise ReportExportError("provenance بلا مراجع أدلة صالحة")
+            result = {
+                "id": provenance.get("derivation_result_id"),
+                "rule_id": provenance.get("rule_id"),
+                "rule_version": provenance.get("rule_version"),
+                "result_sha256": provenance.get("derivation_result_sha256"),
+                "evidence_ids": [item["id"] for item in evidence],
+                "evidence_hashes": [item["sha256"] for item in evidence],
+            }
+            report = build_local_report(result, evidence=evidence)
+            dialog = ReportManifestDialog.from_report(report, parent=self)
+            dialog.setModal(True)
+            dialog.text_edit.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+            dialog.exec()
+            dialog.deleteLater()
+        except (ReportExportError, PromotionError, sqlite3.DatabaseError, KeyError, TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "تعذرت معاينة فهرس التقرير", str(exc))
+            return
 
     def _refresh_programs(self, select_id: int | None = None) -> None:
         items = self.db.list_programs()
