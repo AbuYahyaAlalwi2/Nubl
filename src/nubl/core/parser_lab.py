@@ -16,6 +16,7 @@ from typing import Callable
 MAX_INPUT_BYTES = 64 * 1024
 MAX_RECORDS = 256
 MAX_FIELD_BYTES = 1024
+MAX_CASES = 256
 
 
 @dataclass(frozen=True)
@@ -139,7 +140,9 @@ def compare_bytes(payload: bytes, case_id: str = "case") -> DifferentialCase:
 
 def run_differential(cases: dict[str, bytes] | tuple[tuple[str, bytes], ...]) -> DifferentialReport:
     """Run named synthetic cases in deterministic insertion order."""
-    items = cases.items() if isinstance(cases, dict) else cases
+    items = tuple(cases.items()) if isinstance(cases, dict) else cases
+    if len(items) > MAX_CASES:
+        raise ValueError("عدد حالات المختبر تجاوز الحد المسموح")
     results = tuple(compare_bytes(payload, case_id) for case_id, payload in items)
     disputed = sum(case.status == "disputed" for case in results)
     return DifferentialReport(results, len(results), disputed)
