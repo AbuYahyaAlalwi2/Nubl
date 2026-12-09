@@ -12,12 +12,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import urlsplit
+from .capability_source import validate_policy_source_url
 
 from .hosts import normalize_scope_pattern
 from .scope_errors import ScopeDenied
 
 
 _CAPABILITY_CATEGORIES = {"passive", "active-safe", "intrusive", "state-changing"}
+# Input-only bounds. JSON rows already persisted are decoded unchanged.
+MAX_ALLOWED_HOSTS = 128
+MAX_EXCLUDED_HOSTS = 128
+MAX_ALLOWED_ACTIONS = 128
+MAX_CAPABILITY_ITEM_LENGTH = 256
 _MAX_EVIDENCE_LIST_LIMIT = 10_000
 
 
@@ -37,8 +43,13 @@ def _validate_capability_input(data: dict[str, Any]) -> None:
         values = data.get(field, [])
         if not isinstance(values, list) or (field == "allowed_hosts" and not values):
             raise ValueError("قائمة المضيفين غير صالحة")
+        limit = MAX_ALLOWED_HOSTS if field == "allowed_hosts" else MAX_EXCLUDED_HOSTS
+        if len(values) > limit:
+            raise ValueError("قائمة المضيفين تتجاوز الحد المسموح")
         if any(not isinstance(value, str) or not value.strip() for value in values):
             raise ValueError("قائمة المضيفين غير صالحة")
+        if any(len(value) > MAX_CAPABILITY_ITEM_LENGTH for value in values):
+            raise ValueError("عنصر قائمة المضيفين طويل جداً")
         for value in values:
             try:
                 normalize_scope_pattern(value)
@@ -47,6 +58,10 @@ def _validate_capability_input(data: dict[str, Any]) -> None:
     actions = data["allowed_actions"]
     if not isinstance(actions, list) or not actions or any(not isinstance(a, str) or not a.strip() for a in actions):
         raise ValueError("قائمة الإجراءات غير صالحة")
+    if len(actions) > MAX_ALLOWED_ACTIONS:
+        raise ValueError("قائمة الإجراءات تتجاوز الحد المسموح")
+    if any(len(action) > MAX_CAPABILITY_ITEM_LENGTH for action in actions):
+        raise ValueError("عنصر قائمة الإجراءات طويل جداً")
     if not isinstance(data["category"], str) or data["category"] not in _CAPABILITY_CATEGORIES:
         raise ValueError("فئة التصريح غير معروفة")
     if data.get("status", "active") not in {"active", "revoked"}:
@@ -394,6 +409,9 @@ class Database:
 
     def create_capability(self, data: dict[str, Any]) -> None:
         _validate_capability_input(data)
+        # New writes use bounded, syntax-only provenance validation.
+        # Persisted legacy rows remain readable and are not migrated.
+        source_url = validate_policy_source_url(data["source_url"])
         with self.transaction() as conn:
             conn.execute(
                 """INSERT INTO capabilities
@@ -403,7 +421,7 @@ class Database:
                 (data["id"], data["program_id"], json.dumps(data["allowed_hosts"]),
                  json.dumps(data.get("excluded_hosts", [])),
                  json.dumps(data["allowed_actions"]), data["category"], data["starts_at"],
-                 data["expires_at"], data["max_rps"], data["max_concurrency"], data["source_url"],
+                 data["expires_at"], data["max_rps"], data["max_concurrency"], source_url,
                  int(data.get("approved", False)), data.get("status", "active"), utc_now(),
                  data.get("approved_at")),
             )

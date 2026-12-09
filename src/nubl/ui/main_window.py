@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from nubl.core.database import Database
+from nubl.core.capability_source import validate_policy_source_url
 from nubl.core.derivation import DerivationEngine
 from nubl.core.evidence import EvidenceStore
 from nubl.core.evidence_catalog_snapshot import CatalogSnapshotError
@@ -585,12 +586,15 @@ class MainWindow(QMainWindow):
                 "excluded_hosts": [v.strip() for v in excluded.split(",") if v.strip()],
                 "allowed_actions": [v.strip() for v in actions.split(",") if v.strip()],
                 "category": category, "starts_at": starts.strip(), "expires_at": expires.strip(),
-                "max_rps": float(rate), "max_concurrency": int(concurrency), "source_url": source.strip(),
+                "max_rps": float(rate), "max_concurrency": int(concurrency),
+                # New-input validation only; legacy rows remain readable and untouched.
+                "source_url": validate_policy_source_url(source),
                 "approved": False, "status": "active",
             }
             self.db.create_capability(data)
-        except (TypeError, ValueError, OverflowError, sqlite3.IntegrityError) as exc:
-            QMessageBox.warning(self, "تعذر إنشاء التصريح", f"القيمة المدخلة غير صالحة: {exc}")
+        except (TypeError, ValueError, OverflowError, sqlite3.IntegrityError):
+            # Do not echo source_url or exception text: it may contain sensitive input.
+            QMessageBox.warning(self, "تعذر إنشاء التصريح", "القيمة المدخلة غير صالحة.")
             return
         self._refresh_capabilities()
         QMessageBox.information(self, "تم إنشاء التصريح", "أُنشئ التصريح محلياً بانتظار مراجعة واعتماد صريح. لا يمنح تصريحاً قانونياً.")
