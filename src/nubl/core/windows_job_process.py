@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
 import os
 import subprocess
 import threading
@@ -19,15 +20,36 @@ class WindowsJobProcessUnavailable(WindowsJobProcessError):
 
 
 class WindowsJobProcessStartError(WindowsJobProcessError):
-    """Raised when startup fails, including any handles left after cleanup."""
+    """Raised when startup fails, including any handles left after cleanup.
 
-    def __init__(self, message: str, *, original_error: Exception | None = None,
+    ``cleanup_owner`` is retained by the exception when startup cleanup could
+    not prove that the process handle was signalled.  Call
+    ``cleanup_owner.retry_cleanup()`` (or ``retry_cleanup()`` on this error)
+    with the same owner/API to retry; callers must not close the raw process
+    handle themselves before a wait on that exact handle succeeds.
+    """
+
+    def __init__(self, message: str, *, original_error: BaseException | None = None,
                  unclosed_handles: tuple[tuple[str, Any], ...] = (),
-                 cleanup_errors: tuple[tuple[str, Exception], ...] = ()):
+                 cleanup_errors: tuple[tuple[str, BaseException], ...] = (),
+                 cleanup_owner: "_StartupCleanupOwner | None" = None):
         super().__init__(message)
         self.original_error = original_error
         self.unclosed_handles = unclosed_handles
         self.cleanup_errors = cleanup_errors
+        self.cleanup_owner = cleanup_owner
+        self.cleanup_id = cleanup_owner.cleanup_id if cleanup_owner is not None else None
+
+    def retry_cleanup(self, timeout: float | None = None) -> tuple[tuple[str, Any], ...]:
+        """Retry cleanup owned by this exception and return still-open handles."""
+        if self.cleanup_owner is None:
+            return self.unclosed_handles
+        remaining, errors = self.cleanup_owner.retry_cleanup(timeout)
+        if not remaining and self.cleanup_id is not None:
+            startup_cleanup_registry.discard(self.cleanup_id)
+        self.unclosed_handles = remaining
+        self.cleanup_errors = errors
+        return remaining
 
 
 class WindowsJobProcessWaitError(WindowsJobProcessError):
@@ -36,6 +58,179 @@ class WindowsJobProcessWaitError(WindowsJobProcessError):
 
 class WindowsJobProcessCloseError(WindowsJobProcessError):
     """Raised when one or more owned handles could not be closed."""
+
+
+class _StartupCleanupOwner:
+    """Exception-owned, retryable startup cleanup state.
+
+    This owner deliberately retains the native API and every still-owned
+    handle.  It never closes a process handle until a wait on that same handle
+    is signalled; a timeout therefore remains retryable rather than becoming
+    an untracked native-handle leak.
+    """
+
+    def __init__(self, api: _Api, job: Any, process: Any, thread: Any):
+        self.api = api
+        self.handles = {name: handle for name, handle in (
+            ("thread", thread), ("process", process), ("job", job)
+        ) if handle is not None}
+        self.errors: list[tuple[str, BaseException]] = []
+        self._lock = threading.RLock()
+        self.cleanup_id: int | None = None
+
+    @property
+    def unclosed_handles(self) -> tuple[tuple[str, Any], ...]:
+        with self._lock:
+            return tuple((name, handle) for name, handle in self.handles.items())
+
+    def has_open_handles(self) -> bool:
+        with self._lock:
+            return bool(self.handles)
+
+    def retry_cleanup(self, timeout: float | None = None) -> tuple[tuple[tuple[str, Any], ...], tuple[tuple[str, BaseException], ...]]:
+        """Retry termination/wait and close only handles proven safe to close."""
+        with self._lock:
+            return self._retry_cleanup_locked(timeout)
+
+    def _retry_cleanup_locked(self, timeout: float | None = None) -> tuple[tuple[tuple[str, Any], ...], tuple[tuple[str, BaseException], ...]]:
+        """Perform cleanup while the owner lock is held."""
+        timeout_ms = _timeout_ms(timeout)
+        process = self.handles.get("process")
+        job = self.handles.get("job")
+        errors: list[tuple[str, BaseException]] = []
+        waited = False
+        if process is not None:
+            _, errors, waited = _terminate_process_best_effort(self.api, process, job, timeout_ms=timeout_ms)
+        # Thread may be released after the process attempt; the root process
+        # handle is retained until this exact handle is signalled.
+        for name in ("thread",):
+            handle = self.handles.get(name)
+            if handle is None:
+                continue
+            try:
+                self.api.close_handle(handle)
+            except BaseException as exc:
+                errors.append((name, exc))
+            else:
+                del self.handles[name]
+        if process is not None and waited:
+            try:
+                self.api.close_handle(process)
+            except BaseException as exc:
+                errors.append(("process", exc))
+            else:
+                del self.handles["process"]
+        # Closing the Job after the process handle follows the historical
+        # ownership order; this is not evidence that the Job became empty.
+        handle = self.handles.get("job")
+        if handle is not None:
+            try:
+                self.api.close_handle(handle)
+            except BaseException as exc:
+                errors.append(("job", exc))
+            else:
+                del self.handles["job"]
+        self.errors = errors
+        return self.unclosed_handles, tuple(errors)
+
+
+class WindowsJobProcessCapacityError(WindowsJobProcessStartError):
+    """Raised before any native resource is allocated when capacity is full."""
+
+
+class StartupCleanupRegistry:
+    """Bounded registry and reservation pool for startup cleanup owners.
+
+    A reservation is acquired before native creation.  It remains occupied by
+    either a successful startup (until ownership is transferred) or a failed
+    startup owner (until all handles are closed).  There is deliberately no
+    overflow container: capacity is a hard resource bound.
+    """
+
+    def __init__(self, capacity: int = 64):
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
+            raise ValueError("capacity must be a positive integer")
+        self.capacity = capacity
+        self._owners: dict[int, _StartupCleanupOwner] = {}
+        self._reserved: set[int] = set()
+        self._ids = itertools.count(1)
+        self._lock = threading.RLock()
+
+    def reserve(self) -> int:
+        with self._lock:
+            if len(self._reserved) >= self.capacity:
+                raise WindowsJobProcessCapacityError(
+                    f"Windows Job Object startup capacity exhausted ({self.capacity} active reservation(s))"
+                )
+            token = next(self._ids)
+            self._reserved.add(token)
+            return token
+
+    def release(self, token: int) -> bool:
+        with self._lock:
+            if token in self._owners:
+                return False
+            if token not in self._reserved:
+                return False
+            self._reserved.remove(token)
+            return True
+
+    def register(self, owner: _StartupCleanupOwner, token: int | None = None) -> int:
+        """Attach an owner to a reserved slot, retaining it strongly for GC safety."""
+        with self._lock:
+            if token is None:
+                token = self.reserve()
+            if token not in self._reserved or token in self._owners:
+                raise RuntimeError("invalid or already-consumed startup reservation")
+            self._owners[token] = owner
+            owner.cleanup_id = token
+            return token
+
+    def discard(self, token: int) -> bool:
+        """Release only after the owner has atomically reached zero handles."""
+        with self._lock:
+            owner = self._owners.get(token)
+        if owner is None:
+            return self.release(token)
+        if owner.has_open_handles():
+            return False
+        with self._lock:
+            current = self._owners.get(token)
+            if current is not owner or owner.has_open_handles():
+                return False
+            del self._owners[token]
+            self._reserved.discard(token)
+            if owner.cleanup_id == token:
+                owner.cleanup_id = None
+            return True
+
+    def retry(self, token: int, timeout: float | None = None):
+        with self._lock:
+            owner = self._owners.get(token)
+        if owner is None:
+            return (), ()
+        remaining, errors = owner.retry_cleanup(timeout)
+        if not remaining:
+            self.discard(token)
+        return remaining, errors
+
+    def snapshot(self):
+        with self._lock:
+            owners = tuple(self._owners.items())
+        return tuple((token, owner.unclosed_handles) for token, owner in owners)
+
+    def retry_all(self, timeout: float | None = None):
+        with self._lock:
+            tokens = tuple(self._owners)
+        return {token: self.retry(token, timeout) for token in tokens}
+
+    @property
+    def reserved_count(self) -> int:
+        with self._lock:
+            return len(self._reserved)
+
+
+startup_cleanup_registry = StartupCleanupRegistry()
 
 
 @dataclass(frozen=True)
@@ -92,6 +287,9 @@ class WindowsJobProcess:
         if _api is None and os.name != "nt":
             raise WindowsJobProcessUnavailable("Windows Job Objects are unavailable on this host")
         command_line = subprocess.list2cmdline([os.fspath(item) for item in command])
+        # Reserve before selecting/creating any native resource.  A full pool
+        # therefore fails deterministically without calling the native API.
+        reservation = startup_cleanup_registry.reserve()
         job = process = thread = None
         try:
             job = api.create_job()
@@ -99,34 +297,28 @@ class WindowsJobProcess:
             process, thread = api.create_process_suspended(command_line, cwd_text, env)
             api.assign_process(job, process)
             api.resume_thread(thread)
+            # Ownership has moved to the returned object; the startup slot is
+            # no longer needed and must not retain the live process.
+            startup_cleanup_registry.release(reservation)
             return cls(api, job, process, thread)
-        except Exception as exc:
-            unclosed: list[tuple[str, Any]] = []
-            cleanup_errors: list[tuple[str, Exception]] = []
-            process_terminated = False
-            if process is not None:
-                process_terminated, termination_errors = _terminate_process_best_effort(
-                    api, process, job, timeout_ms=0
-                )
-                cleanup_errors.extend(termination_errors)
-            for name, handle in (("thread", thread), ("process", process), ("job", job)):
-                if handle is not None:
-                    if name == "process" and not process_terminated:
-                        unclosed.append((name, handle))
-                        continue
-                    try:
-                        api.close_handle(handle)
-                    except Exception as cleanup_exc:
-                        unclosed.append((name, handle))
-                        cleanup_errors.append((name, cleanup_exc))
+        except BaseException as exc:
+            cleanup_owner = _StartupCleanupOwner(api, job, process, thread)
+            unclosed, cleanup_errors = cleanup_owner.retry_cleanup(0)
+            if unclosed:
+                startup_cleanup_registry.register(cleanup_owner, reservation)
+            else:
+                # Failed startup reached a terminal cleanup state; release the
+                # reservation only after every owned handle was closed.
+                startup_cleanup_registry.release(reservation)
             detail = f"Windows Job Object startup failed: {exc}"
             if cleanup_errors:
                 detail += "; cleanup also failed for: " + ", ".join(name for name, _ in cleanup_errors)
             raise WindowsJobProcessStartError(
                 detail,
                 original_error=exc,
-                unclosed_handles=tuple(unclosed),
-                cleanup_errors=tuple(cleanup_errors),
+                unclosed_handles=unclosed,
+                cleanup_errors=cleanup_errors,
+                cleanup_owner=cleanup_owner,
             ) from exc
 
     @property
@@ -161,16 +353,17 @@ class WindowsJobProcess:
             delivered = False
             active: int | None = None
             root_exited = self._root_exited
-            close_error: Exception | None = None
+            process_waited = root_exited is True
+            close_error: BaseException | None = None
             deadline = started + timeout
-            job_termination_error: Exception | None = None
+            job_termination_error: BaseException | None = None
             try:
                 try:
                     self._api.terminate_job(self._job, 1)
                     delivered = True
-                except Exception as exc:
+                except BaseException as exc:
                     job_termination_error = exc
-                process_terminated, process_errors = _terminate_process_best_effort(
+                process_terminated, process_errors, process_waited = _terminate_process_best_effort(
                     self._api, self._process, self._job, timeout_ms=_remaining_ms(deadline)
                 )
                 if job_termination_error is not None:
@@ -180,11 +373,12 @@ class WindowsJobProcess:
                         started, delivered, root_exited, active,
                         "Independent process termination was not fully confirmed: "
                         + "; ".join(str(error) for _, error in process_errors),
-                        preserve_process=not process_terminated,
+                        preserve_process=not process_waited,
                     )
                 if root_exited is None and self._process is not None:
                     root_exited = self._api.wait_handle(self._process, _remaining_ms(deadline))
                     if root_exited:
+                        process_waited = True
                         self._root_exited = True
                         self._close_process_handles_locked()
                 while True:
@@ -193,8 +387,15 @@ class WindowsJobProcess:
                     if active == 0 or time.monotonic() >= deadline:
                         break
                     time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
-            except Exception as exc:
-                return self._uncertain_report(started, delivered, root_exited, active, f"Stop operation failed ({type(exc).__name__}): {exc}")
+            except BaseException as exc:
+                report = self._uncertain_report(
+                    started, delivered, root_exited, active,
+                    f"Stop operation failed ({type(exc).__name__}): {exc}",
+                    preserve_process=not process_waited and root_exited is not True,
+                )
+                if not isinstance(exc, Exception):
+                    raise
+                return report
             try:
                 self._close_locked()
             except WindowsJobProcessCloseError as exc:
@@ -208,14 +409,15 @@ class WindowsJobProcess:
 
     def close(self) -> None:
         with self._lock:
-            # The process handle is retained when independent termination is not
-            # confirmed.  Retry with that handle even after the Job handle was
-            # closed; otherwise the only remaining termination path is lost.
+            # Retain the process handle only while it is still running or its
+            # state cannot be observed.  Once this exact handle is signalled,
+            # it is safe to release even if TerminateProcess raced with exit;
+            # that observation does not make the Job Object empty.
             if self._process is not None:
-                terminated, errors = _terminate_process_best_effort(
+                terminated, errors, process_waited = _terminate_process_best_effort(
                     self._api, self._process, self._job, timeout_ms=0
                 )
-                if not terminated:
+                if not terminated and not process_waited:
                     try:
                         self._close_thread_and_job_locked()
                     except WindowsJobProcessCloseError as close_error:
@@ -226,14 +428,14 @@ class WindowsJobProcess:
             self._close_locked()
 
     def _close_locked(self) -> None:
-        errors: list[Exception] = []
+        errors: list[BaseException] = []
         for attr in ("_thread", "_process", "_job"):
             handle = getattr(self, attr)
             if handle is None:
                 continue
             try:
                 self._api.close_handle(handle)
-            except Exception as exc:
+            except BaseException as exc:
                 errors.append(exc)
             else:
                 setattr(self, attr, None)
@@ -242,14 +444,14 @@ class WindowsJobProcess:
             raise WindowsJobProcessCloseError("one or more owned handles could not be closed") from errors[0]
 
     def _close_process_handles_locked(self) -> None:
-        errors: list[Exception] = []
+        errors: list[BaseException] = []
         for attr in ("_thread", "_process"):
             handle = getattr(self, attr)
             if handle is None:
                 continue
             try:
                 self._api.close_handle(handle)
-            except Exception as exc:
+            except BaseException as exc:
                 errors.append(exc)
             else:
                 setattr(self, attr, None)
@@ -269,14 +471,14 @@ class WindowsJobProcess:
                              max(0.0, time.monotonic() - started), f"{detail}. {_LIMITATION}")
 
     def _close_thread_and_job_locked(self) -> None:
-        errors: list[Exception] = []
+        errors: list[BaseException] = []
         for attr in ("_thread", "_job"):
             handle = getattr(self, attr)
             if handle is None:
                 continue
             try:
                 self._api.close_handle(handle)
-            except Exception as exc:
+            except BaseException as exc:
                 errors.append(exc)
             else:
                 setattr(self, attr, None)
@@ -286,45 +488,47 @@ class WindowsJobProcess:
 
 
 def _terminate_process_best_effort(api: _Api, process: Any, job: Any,
-                                   *, timeout_ms: int) -> tuple[bool, list[tuple[str, Exception]]]:
+                                   *, timeout_ms: int) -> tuple[bool, list[tuple[str, BaseException]], bool]:
     """Terminate the root independently, then wait and query where possible.
 
     A successful TerminateProcess plus a signalled wait is positive evidence.
-    If TerminateProcess races with the process's natural/job termination, its
-    failure may be ignored only when this same process handle is signalled and
-    ActiveProcesses was observed as zero. A timeout or missing job observation
-    is never enough to turn that failure into success.
+    The returned ``wait_observed`` is separate from termination confirmation:
+    a signalled handle permits safe handle cleanup, but does not prove that the
+    Job Object is empty. If TerminateProcess races with natural/job
+    termination, its failure may be ignored only when this same process handle
+    is signalled and ActiveProcesses was observed as zero. A timeout or
+    missing job observation is never enough to turn that failure into success.
     """
     if process is None:
-        return True, []
-    errors: list[tuple[str, Exception]] = []
-    terminate_error: Exception | None = None
+        return True, [], False
+    errors: list[tuple[str, BaseException]] = []
+    terminate_error: BaseException | None = None
     try:
         api.terminate_process(process, 1)
-    except Exception as exc:
+    except BaseException as exc:
         terminate_error = exc
     try:
         wait_observed = api.wait_handle(process, timeout_ms)
         if not wait_observed:
             errors.append(("wait_process", TimeoutError("process termination was not observed")))
-    except Exception as exc:
+    except BaseException as exc:
         wait_observed = False
         errors.append(("wait_process", exc))
     active_observed: int | None = None
     if job is not None:
         try:
             active_observed = api.active_count(job)
-        except Exception as exc:
+        except BaseException as exc:
             errors.append(("query_job", exc))
     if terminate_error is None:
-        return not errors, errors
+        return not errors, errors, wait_observed
     if wait_observed and active_observed == 0 and not any(name != "terminate_process" for name, _ in errors):
         # The call may race with exit (for example ERROR_ACCESS_DENIED). The
         # wait is on this exact handle and the job query independently proves
         # that no job member remains active.
-        return True, []
+        return True, [], wait_observed
     errors.insert(0, ("terminate_process", terminate_error))
-    return False, errors
+    return False, errors, wait_observed
 
 
 _LIMITATION = (
