@@ -139,11 +139,50 @@ class MainWindow(QMainWindow):
         stop = QPushButton("إيقاف طارئ للمهام")
         stop.clicked.connect(self._emergency_stop)
         layout.addWidget(stop)
+        self.job_status_label = QLabel("حالة المهام: لا يوجد طلب إيقاف طارئ.")
+        self.job_status_label.setObjectName("jobEmergencyStatusLabel")
+        self.job_status_label.setWordWrap(True)
+        self.job_status_label.setStyleSheet("background:#f8f9fa; padding:8px")
+        layout.addWidget(self.job_status_label)
+        self._refresh_job_status()
         layout.addStretch(1)
         return page
 
+    def _refresh_job_status(self) -> None:
+        if not hasattr(self, "job_status_label"):
+            return
+        status = self.jobs.status_snapshot()
+        if not status["emergency_stop_requested"]:
+            self.job_status_label.setText("حالة المهام: لا يوجد طلب إيقاف طارئ.")
+            return
+        active = int(status["active_count"])
+        finished = int(status["emergency_finished"])
+        total = int(status["emergency_total"])
+        failed = int(status["emergency_failed"])
+        if failed:
+            self.job_status_label.setText(
+                f"فشل حفظ الحالة النهائية لـ {failed} من أصل {total} مهمة بعد طلب الإيقاف. "
+                f"انتهت العمال فعلياً لـ {finished} فقط؛ لا يُعد الطلب مكتملاً ولا يمكن إعادة ضبطه. "
+                "راجع سجل التشغيل/قاعدة البيانات قبل أي معالجة، ولا يعني الإيقاف التعاوني شفاء هذا الفشل."
+            )
+            return
+        if active:
+            self.job_status_label.setText(
+                "تم طلب الإيقاف التعاوني؛ ما زالت هناك "
+                f"{active} مهمة قيد التصريف (تعمل: {status['running_count']}، "
+                f"في الانتظار: {status['queued_count']}، قيد البدء: {status['starting_count']}). "
+                "لم تُقتل الخيوط ولم يُفرض إيقاف فوري. "
+                "قد يحجب إغلاق التطبيق حتى تعود العمال المتعاونة."
+            )
+        else:
+            self.job_status_label.setText(
+                f"اكتمل تصريف طلب الإيقاف التعاوني: انتهت {finished} من أصل {total} مهمة. "
+                "تم حفظ الحالات النهائية بنجاح؛ لم تُقتل الخيوط ولم يُفرض إيقاف فوري."
+            )
+
     def _refresh_resources(self) -> None:
         """Refresh metrics in a worker; a slow OS API must not block the UI thread."""
+        self._refresh_job_status()
         if not hasattr(self, "resource_process_table"):
             return
         if self._resource_closed:
@@ -1109,6 +1148,7 @@ class MainWindow(QMainWindow):
 
     def _emergency_stop(self) -> None:
         count = self.jobs.emergency_stop()
+        self._refresh_job_status()
         QMessageBox.information(self, "الإيقاف الطارئ", f"تم إرسال إشارة الإيقاف إلى {count} مهمة.")
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
