@@ -60,6 +60,47 @@ def test_capability_input_is_fail_closed_and_audit_is_transactional(tmp_path: Pa
         db.close()
 
 
+@pytest.mark.parametrize("source_url", [
+    "https://example.test/policy%25ZZ",
+    "https://example.test/policy%250a",
+    "https://example.test/policy%255c",
+    "https://example.test/policy%2520",
+    "HTTPS://example.test/policy",
+    "https://example.test/policy?",
+    "https://bücher.example/policy",
+    "https://example.test/" + "a" * 2028,
+])
+def test_database_create_capability_enforces_new_source_policy(tmp_path: Path, source_url: str):
+    db = Database(tmp_path / "nubl.sqlite3")
+    try:
+        program = db.add_program("Example")
+        with pytest.raises(ValueError):
+            db.create_capability(capability(program, source_url=source_url))
+        assert db.list_capabilities() == []
+    finally:
+        db.close()
+
+
+def test_database_create_capability_preserves_trimmed_valid_source_and_legacy_reads(tmp_path: Path):
+    db = Database(tmp_path / "nubl.sqlite3")
+    try:
+        program = db.add_program("Example")
+        db.create_capability(capability(program, source_url="  https://example.test/policy  "))
+        assert db.get_capability("local-test-cap")["source_url"] == "https://example.test/policy"
+
+        # A pre-policy row is read verbatim and is not revalidated or rewritten.
+        legacy = capability(program, id="legacy-cap", source_url="HTTPS://legacy.example/policy?")
+        db._conn.execute(
+            "INSERT INTO capabilities (id,program_id,allowed_hosts_json,excluded_hosts_json,allowed_actions_json,category,starts_at,expires_at,max_rps,max_concurrency,source_url,approved,status,created_at,approved_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (legacy["id"], program, '[]', '[]', '["http_get"]', legacy["category"], legacy["starts_at"], legacy["expires_at"], 1.0, 1, legacy["source_url"], 0, "active", legacy["created_at"] if "created_at" in legacy else datetime.now(timezone.utc).isoformat(), None),
+        )
+        db._conn.commit()
+        assert db.get_capability("legacy-cap")["source_url"] == legacy["source_url"]
+        assert any(row["source_url"] == legacy["source_url"] for row in db.list_capabilities())
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize("approved", [2, -1, 3, "1", 1.0, object()])
 def test_capability_rejects_non_boolean_or_binary_approval(tmp_path: Path, approved):
     db = Database(tmp_path / "nubl.sqlite3")
