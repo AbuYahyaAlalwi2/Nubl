@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import uuid
 import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
+from shiboken6 import delete as delete_qt_object
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-    QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QApplication, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from nubl.core.database import Database
@@ -19,31 +21,34 @@ from nubl.core.derivation import DerivationEngine
 from nubl.core.evidence import EvidenceStore
 from nubl.core.backup import create_backup
 from nubl.core.feedback_outcomes import FeedbackOutcomeError, FeedbackOutcomeStore, OUTCOMES
+from nubl.core.finding_promotion import FindingPromotionService, PromotionError
 from nubl.core.jobs import JobManager
 from nubl.core.policy_diff import compare_policy_texts
 from nubl.core.policies import extract_scope_candidates
 from nubl.core.system_resources import ResourceSnapshot, collect_snapshot
 
 
-_ORPHANED_RESOURCE_POOLS: list[QThreadPool] = []
+class _ResourceState:
+    """Python-only handoff record shared by one daemon resource thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.done = False
+        self.result: object = None
+
+    def finish(self, result: object) -> None:
+        with self._lock:
+            self.result = result
+            self.done = True
 
 
-class _ResourceSignals(QObject):
-    finished = Signal(object)
-
-
-class _ResourceTask(QRunnable):
-    def __init__(self, limit: int):
-        super().__init__()
-        self.limit = limit
-        self.signals = _ResourceSignals()
-
-    def run(self) -> None:
-        try:
-            snapshot = collect_snapshot(limit=self.limit)
-        except Exception as exc:  # defensive boundary for optional OS APIs
-            snapshot = exc
-        self.signals.finished.emit(snapshot)
+def _collect_resource_snapshot(state: _ResourceState, limit: int) -> None:
+    """Run outside Qt; the target deliberately receives no QWidget/QObject."""
+    try:
+        snapshot = collect_snapshot(limit=limit)
+    except Exception as exc:  # defensive boundary for optional OS APIs
+        snapshot = exc
+    state.finish(snapshot)
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +59,9 @@ class MainWindow(QMainWindow):
         self.db = Database(data_dir / "nubl.sqlite3")
         self.evidence_store = EvidenceStore(data_dir / "evidence", self.db)
         self.derivation_engine = DerivationEngine(self.db, self.evidence_store)
+        # This service only records an explicit human selection. It never confirms
+        # a finding and does not perform network research or authorization.
+        self.finding_promotion_service = FindingPromotionService(self.db)
         # The feedback store owns only its append-only schema and transactions;
         # findings remain the existing database records and are never duplicated.
         # A legacy/incomplete feedback schema must not prevent the rest of the
@@ -77,10 +85,8 @@ class MainWindow(QMainWindow):
         tabs.addTab(self._feedback_outcomes(), "نتائج التقارير")
         tabs.addTab(self._security(), "الأمان والإعدادات")
         self.setCentralWidget(tabs)
-        # Do not parent the pool to the window: a resource probe may outlive a
-        # bounded close wait, and QThreadPool destruction waits for its worker.
-        self._resource_pool = QThreadPool()
-        self._resource_task_running = False
+        self._resource_thread: threading.Thread | None = None
+        self._resource_state: _ResourceState | None = None
         self._resource_closed = False
         self._resource_timer = QTimer(self)
         self._resource_timer.setInterval(2000)
@@ -136,16 +142,28 @@ class MainWindow(QMainWindow):
         """Refresh metrics in a worker; a slow OS API must not block the UI thread."""
         if not hasattr(self, "resource_process_table"):
             return
-        if self._resource_task_running or self._resource_closed:
+        if self._resource_closed:
             return
-        self._resource_task_running = True
-        task = _ResourceTask(50)
-        self._resource_task = task
-        task.signals.finished.connect(self._apply_resource_snapshot)
-        self._resource_pool.start(task)
+        state = self._resource_state
+        if state is not None:
+            if not state.done:
+                return
+            self._apply_resource_snapshot(state.result)
+            self._resource_state = None
+            self._resource_thread = None
+            return
+        state = _ResourceState()
+        thread = threading.Thread(
+            target=_collect_resource_snapshot,
+            args=(state, 50),
+            name="nubl-resource-snapshot",
+            daemon=True,
+        )
+        self._resource_state = state
+        self._resource_thread = thread
+        thread.start()
 
     def _apply_resource_snapshot(self, result: object) -> None:
-        self._resource_task_running = False
         if self._resource_closed or not hasattr(self, "resource_process_table"):
             return
         if isinstance(result, Exception):
@@ -805,6 +823,15 @@ class MainWindow(QMainWindow):
             self._refresh_assets()
 
     def _import_evidence(self) -> None:
+        programs = self.db.list_programs()
+        if not programs:
+            QMessageBox.information(self, "أضف برنامجاً", "أنشئ برنامجاً أولاً قبل استيراد دليل وربطه به.")
+            return
+        labels = [f"{item['name']} (#{item['id']})" for item in programs]
+        selection, ok = QInputDialog.getItem(self, "البرنامج", "اربط الدليل بالبرنامج:", labels, 0, False)
+        if not ok:
+            return
+        program = programs[labels.index(selection)]
         file_path, _ = QFileDialog.getOpenFileName(self, "اختر ملف دليل")
         if not file_path:
             return
@@ -814,8 +841,9 @@ class MainWindow(QMainWindow):
         try:
             path = Path(file_path)
             item = self.evidence_store.save(
-                path.read_bytes(), kind=kind, tool_name="manual-import", tool_version="0.1.0",
-                sensitivity="unclassified", metadata={"source_filename": path.name},
+                path.read_bytes(), kind=kind.strip(), tool_name="manual-import", tool_version="0.1.0",
+                program_id=program["id"], sensitivity="unclassified",
+                metadata={"source_filename": path.name},
             )
         except Exception as exc:
             QMessageBox.critical(self, "تعذر الاستيراد", str(exc))
@@ -863,7 +891,7 @@ class MainWindow(QMainWindow):
 
     def _present_derivation_result(self, result) -> None:
         dialog = QDialog(self)
-        dialog.setWindowTitle("نتيجة مرشحة — NUBL-FINDING")
+        dialog.setWindowTitle("مراجعة مرشح — NUBL-FINDING")
         dialog.resize(760, 520)
         layout = QVBoxLayout(dialog)
         warning = QLabel(
@@ -881,15 +909,52 @@ class MainWindow(QMainWindow):
             f"العنوان: {result.title}\n"
             f"الثقة الإرشادية: {result.confidence:.2f}\n"
             f"المعرف: {result.id}\n"
-            f"الأدلة المحددة: {', '.join(result.evidence_ids)}\n\n"
+            f"الأدلة المحددة (مراجع): {', '.join(result.evidence_ids)}\n"
+            f"بصمات الأدلة: {', '.join(result.evidence_hashes)}\n\n"
             f"التفاصيل:\n{result.detail}\n\n"
             f"SHA-256 للنتيجة: {result.result_sha256}"
         )
         layout.addWidget(details)
+        reviewed = QCheckBox("راجعت المرشح والدليل والمراجع أعلاه صراحةً؛ اخترت الترقية إلى سجل candidate")
+        reviewed.setObjectName("promotionReviewCheckbox")
+        layout.addWidget(reviewed)
+        reviewer = QLineEdit()
+        reviewer.setObjectName("promotionReviewerId")
+        reviewer.setPlaceholderText("معرّف المراجع (مطلوب، مثال: alice)")
+        layout.addWidget(reviewer)
+        note = QPlainTextEdit()
+        note.setObjectName("promotionSelectionNote")
+        note.setPlaceholderText("ملاحظة المراجعة (اختيارية، حتى 2000 حرف)")
+        note.setMaximumHeight(80)
+        layout.addWidget(note)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        promote = buttons.addButton("ترقية المرشح بعد المراجعة", QDialogButtonBox.ButtonRole.AcceptRole)
+        promote.setObjectName("promoteCandidateButton")
         buttons.rejected.connect(dialog.reject)
+        def promote_candidate() -> None:
+            if not reviewed.isChecked():
+                QMessageBox.warning(dialog, "مراجعة مطلوبة", "فعّل checkbox بعد مراجعة المرشح والدليل والمراجع.")
+                return
+            try:
+                promotion = self.finding_promotion_service.promote(
+                    result.id, selected=True, reviewer_id=reviewer.text().strip(),
+                    selection_note=note.toPlainText(),
+                )
+            except (PromotionError, sqlite3.DatabaseError) as exc:
+                QMessageBox.warning(dialog, "تعذرت ترقية المرشح", str(exc))
+                return
+            QMessageBox.information(
+                dialog, "تم تسجيل الاختيار البشري",
+                f"تم حفظ المرشح في سجل findings بالمعرف:\n{promotion.finding_id}\n\n"
+                "الحالة ما زالت candidate وغير مؤكدة. لم تُثبت ثغرة ولم يُجرَ بحث شبكي أو مصادقة تصريح.",
+            )
+            dialog.accept()
+        promote.clicked.connect(promote_candidate)
         layout.addWidget(buttons)
         dialog.exec()
+        # The modal loop can be closed by a test or by the user. Destroy this
+        # child now rather than deferring it until parent/QApplication teardown.
+        delete_qt_object(dialog)
 
     def _save_sqlite_backup(self) -> None:
         archive_path, _ = QFileDialog.getSaveFileName(
@@ -926,17 +991,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._resource_closed = True
         self._resource_timer.stop()
-        task = getattr(self, "_resource_task", None)
-        if task is not None:
-            try:
-                task.signals.finished.disconnect(self._apply_resource_snapshot)
-            except (RuntimeError, TypeError):
-                pass
-        pool = self._resource_pool
-        if not pool.waitForDone(250):
-            # Keep the pool alive until its non-terminable worker returns. It
-            # has no window parent, and its result signal is disconnected.
-            _ORPHANED_RESOURCE_POOLS.append(pool)
+        # Detach immediately. The daemon thread owns only Python state until
+        # its OS call returns; it never owns or touches Qt objects.
+        self._resource_state = None
+        self._resource_thread = None
         self.jobs.close()
         self.db.close()
         event.accept()
