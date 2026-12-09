@@ -7,6 +7,7 @@ empty/partial snapshot rather than escaping into the UI.
 from __future__ import annotations
 
 import ctypes
+import heapq
 import ntpath
 import os
 import platform
@@ -63,12 +64,13 @@ def _linux_memory() -> MemoryStats | None:
 
 
 def _linux_processes(limit: int) -> list[ProcessInfo]:
-    processes: list[ProcessInfo] = []
+    # Keep only the best ``limit`` entries while scanning all PIDs.  The old
+    # limit*2 early-stop was not a safe approximation: /proc enumeration order
+    # is not a ranking, so a large process appearing later could be omitted.
+    best: list[tuple[int, int, int, str]] = []
     try:
         pids = (entry for entry in os.listdir("/proc") if entry.isdigit())
         for pid_text in pids:
-            if len(processes) >= limit * 2:
-                break
             pid = int(pid_text)
             try:
                 status = Path("/proc", pid_text, "status").read_text(encoding="utf-8", errors="replace")
@@ -77,10 +79,20 @@ def _linux_processes(limit: int) -> list[ProcessInfo]:
                 rss = int(rss_line.split()[1]) * 1024 if rss_line else 0
             except (OSError, ValueError, IndexError):
                 continue
-            processes.append(ProcessInfo(pid, name[:120] or "unknown", max(0, rss)))
+            rss = max(0, rss)
+            process_name = name[:120] or "unknown"
+            # Lower RSS is evicted first; for equal RSS, lower PIDs win.
+            candidate = (rss, -pid, pid, process_name)
+            if len(best) < limit:
+                heapq.heappush(best, candidate)
+            elif candidate > best[0]:
+                heapq.heapreplace(best, candidate)
     except OSError:
         return []
-    return sorted(processes, key=lambda item: (-item.rss_bytes, item.pid))[:limit]
+    return [
+        ProcessInfo(pid, name, rss)
+        for rss, _negative_pid, pid, name in sorted(best, key=lambda item: (-item[0], item[2]))
+    ]
 
 
 def _windows_memory() -> MemoryStats | None:
