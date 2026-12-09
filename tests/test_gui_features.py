@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +25,15 @@ class ArabicGuiFeatureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def _wait_import(cls, window):
+        deadline = time.monotonic() + 3
+        while window._evidence_import_thread is not None and time.monotonic() < deadline:
+            cls.app.processEvents()
+            time.sleep(0.01)
+        cls.app.processEvents()
+        assert window._evidence_import_thread is None
 
     @staticmethod
     def _candidate(window):
@@ -67,6 +77,7 @@ class ArabicGuiFeatureTests(unittest.TestCase):
                     return_value=("  local_note  ", True),
                 ), patch("nubl.ui.main_window.QMessageBox.information"):
                     window._import_evidence()
+                    self._wait_import(window)
                 saved = window.db.list_evidence()
                 self.assertEqual(len(saved), 1)
                 self.assertEqual(saved[0]["program_id"], second)
@@ -95,6 +106,7 @@ class ArabicGuiFeatureTests(unittest.TestCase):
                     return_value=("local_note", True),
                 ), patch("nubl.ui.main_window.QMessageBox.information"):
                     window._import_evidence()
+                    self._wait_import(window)
 
                 imported = window.db.list_evidence()
                 self.assertEqual(len(imported), 1)
