@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" href="/nubl_logo_transparent.png" />
+    <link rel="apple-touch-icon" href="/nubl_logo_transparent.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+    />
+    <meta
+      name="theme-color"
+      content="#fafcfe"
+      media="(prefers-color-scheme: light)"
+    />
+    <meta
+      name="theme-color"
+      content="#152a4f"
+      media="(prefers-color-scheme: dark)"
+    />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Nubl" />
+    <title>Nubl</title>
+    <script>
+      // Arabic is the desktop's first-run language; keep web preferences intact.
+      try {
+        if (
+          new URLSearchParams(location.search).get('desktop') === '1' &&
+          !localStorage.getItem('lang')
+        ) {
+          localStorage.setItem('lang', 'ar');
+        }
+      } catch (e) {}
+      // The saved app theme (ThemeProvider's 'theme' key) before first paint,
+      // so the boot splash shows the app's background, not the OS scheme's.
+      (function () {
+        try {
+          var theme = localStorage.getItem('theme');
+          var dark =
+            theme === 'dark' ||
+            (theme !== 'light' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.classList.add(dark ? 'dark' : 'light');
+        } catch (e) {
+          // storage blocked: the splash stays light until the app starts
+        }
+      })();
+    </script>
+    <style>#boot-splash{z-index:9999;background:#fafcfe;flex-direction:column;justify-content:center;align-items:center;gap:16px;transition:opacity .25s;display:flex;position:fixed;inset:0}.boot-logo{border-radius:8px;width:48px;max-width:none;height:48px;display:block}.boot-spinner{box-sizing:border-box;border:2px solid #d4d4d8;border-top-color:#3b5bdb;border-radius:50%;width:28px;height:28px;animation:.8s linear infinite boot-spin}#boot-splash.hide{opacity:0;pointer-events:none}@keyframes boot-spin{to{transform:rotate(360deg)}}.dark #boot-splash{background:#070a12}.dark .boot-spinner{border-color:#3b5bdb #27272a #27272a}</style>
+    <script type="module" crossorigin src="/assets/index-Dn9PBD0k.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/rolldown-runtime-B0Z9INg1.js">
+    <link rel="modulepreload" crossorigin href="/assets/jsx-runtime-DRRqQ-cy.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-DXLr02yy.js">
+    <link rel="modulepreload" crossorigin href="/assets/i18n-dictionary-BwaaK-K6.js">
+    <link rel="modulepreload" crossorigin href="/assets/bundle-mjs-DS0BzJnq.js">
+    <link rel="modulepreload" crossorigin href="/assets/queries-Bv5MezDe.js">
+    <link rel="modulepreload" crossorigin href="/assets/useStore-Di6Ssm3D.js">
+    <link rel="modulepreload" crossorigin href="/assets/link-H4LSstXz.js">
+    <link rel="modulepreload" crossorigin href="/assets/redirect-CeqMsKIL.js">
+    <link rel="modulepreload" crossorigin href="/assets/useMatch-B2ExuxOp.js">
+    <link rel="modulepreload" crossorigin href="/assets/useParams-BL3uDizk.js">
+    <link rel="modulepreload" crossorigin href="/assets/useSearch-DybXu1Ji.js">
+    <link rel="modulepreload" crossorigin href="/assets/button-BdQhTdho.js">
+    <link rel="modulepreload" crossorigin href="/assets/route-Db-JyleU.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-CkzOimfx.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-BQAEjrPk.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-UhqCmQYX.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-B8DCG7jR.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-BALiiAco.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-DOduywGN.js">
+    <link rel="modulepreload" crossorigin href="/assets/createLucideIcon-Dqbkz1MX.js">
+    <link rel="modulepreload" crossorigin href="/assets/lib-TLK8UIGX.js">
+    <link rel="modulepreload" crossorigin href="/assets/chevron-down-C1bz4MDo.js">
+    <link rel="modulepreload" crossorigin href="/assets/loader-circle-CxruNl_O.js">
+    <link rel="modulepreload" crossorigin href="/assets/pencil-CwhV3jjO.js">
+    <link rel="modulepreload" crossorigin href="/assets/activity-ButVPVkG.js">
+    <link rel="modulepreload" crossorigin href="/assets/message-square-qDWVcPi5.js">
+    <link rel="modulepreload" crossorigin href="/assets/trash-2-CfTbBi_0.js">
+    <link rel="modulepreload" crossorigin href="/assets/es2015-C_SLtg-M.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-Coox47Ww.js">
+    <link rel="modulepreload" crossorigin href="/assets/authClient-BkQjnWHF.js">
+    <link rel="modulepreload" crossorigin href="/assets/dialog-C3T1i8gi.js">
+    <link rel="modulepreload" crossorigin href="/assets/input-IEcaX1uM.js">
+    <link rel="modulepreload" crossorigin href="/assets/confirm-dialog-BJk9iIhA.js">
+    <link rel="modulepreload" crossorigin href="/assets/avatar-D_3LUjqu.js">
+    <link rel="modulepreload" crossorigin href="/assets/textarea-C9XaXbTp.js">
+    <link rel="modulepreload" crossorigin href="/assets/skeleton-sW9dYiuy.js">
+    <link rel="modulepreload" crossorigin href="/assets/format-BpijyeqD.js">
+    <link rel="modulepreload" crossorigin href="/assets/formatDistanceToNow-BWuPH4wQ.js">
+    <link rel="modulepreload" crossorigin href="/assets/comment-thread-OGA3Kbr1.js">
+    <link rel="modulepreload" crossorigin href="/assets/access-denied-B4MmVD7s.js">
+    <link rel="modulepreload" crossorigin href="/assets/useWorkspaceSelector-BuSHTgFl.js">
+    <link rel="modulepreload" crossorigin href="/assets/usePermission-CIF9-z5b.js">
+    <link rel="modulepreload" crossorigin href="/assets/useDocumentTitle-DoYnWKRq.js">
+    <link rel="modulepreload" crossorigin href="/assets/check-BJ5BY77N.js">
+    <link rel="modulepreload" crossorigin href="/assets/checkbox-BA4Eeeym.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-BaDQ2pmO.js">
+    <link rel="modulepreload" crossorigin href="/assets/chevron-up-CpU1jwIy.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-D8Wfxh48.js">
+    <link rel="modulepreload" crossorigin href="/assets/select-Dx7Ji4Fp.js">
+    <link rel="modulepreload" crossorigin href="/assets/table-CmtrInjl.js">
+    <link rel="modulepreload" crossorigin href="/assets/use-debounce-C1aWpSx-.js">
+    <link rel="modulepreload" crossorigin href="/assets/chevron-left-C9XJT3K4.js">
+    <link rel="modulepreload" crossorigin href="/assets/chevron-right-Bk98d-KR.js">
+    <link rel="modulepreload" crossorigin href="/assets/ellipsis-CvCP3eCA.js">
+    <link rel="modulepreload" crossorigin href="/assets/pagination-BVS0W6wh.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-Bfmwyoqd.js">
+    <link rel="modulepreload" crossorigin href="/assets/progress-BzrFCz0K.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-vjp3SRlN.css">
+  <link rel="manifest" href="/manifest.webmanifest"><script id="vite-plugin-pwa:register-sw" src="/registerSW.js"></script></head>
+  <body>
+    <div id="boot-splash">
+      <img src="/nubl_logo_transparent.png" alt="Nubl" width="48" height="48" class="boot-logo" />
+      <span class="boot-spinner" aria-hidden="true"></span>
+    </div>
+    <div id="root"></div>
+  </body>
+</html>

@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>نُبل | مركز إدارة الثغرات</title>
+    <link rel="stylesheet" href="/ui_web/app.css">
+    <script src="/ui_web/app.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar">
+        <a class="brand" href="#" aria-label="نبل - الصفحة الرئيسية">
+          <span class="brand-mark">ن</span>
+          <span><strong>نُبل</strong><small>مركز إدارة الثغرات</small></span>
+        </a>
+
+        <div class="workspace-label">مساحة العمل <span class="workspace-dot"></span></div>
+        <nav class="main-nav" aria-label="التنقل الرئيسي">
+          <button class="nav-item active" type="button" data-view="overview"><span class="nav-icon">⌂</span>نظرة عامة</button>
+          <button class="nav-item" type="button" data-view="scope"><span class="nav-icon">◎</span>النطاق والأصول</button>
+          <button class="nav-item" type="button" data-view="findings"><span class="nav-icon">▤</span>إدارة النتائج</button>
+          <button class="nav-item" type="button" data-view="analysis"><span class="nav-icon">⌁</span>التحليل والتقارير</button>
+          <button class="nav-item" type="button" data-view="chat"><span class="nav-icon">◌</span>محادثة نُبل</button>
+          <button class="nav-item" type="button" data-view="integrations"><span class="nav-icon">↗</span>الأنظمة المرتبطة</button>
+          <button class="nav-item" type="button" data-view="tasks"><span class="nav-icon">⚙</span>مركز المهام</button>
+          <button class="nav-item" type="button" data-view="approvals"><span class="nav-icon">🔒</span>مركز الموافقات</button>
+          <button class="nav-item" type="button" data-view="policy"><span class="nav-icon">⚖</span>إعدادات الموافقات</button>
+        </nav>
+
+        <div class="sidebar-bottom">
+          <div class="local-status"><span class="live-dot"></span><span><strong>قاعدة محلية</strong><small>تخزين محلي فقط</small></span></div>
+          <div class="stats-grid">
+            <div><strong id="programCount">0</strong><span>البرامج</span></div>
+            <div><strong id="assetCount">0</strong><span>الأصول</span></div>
+            <div><strong id="pendingCount">0</strong><span>معلق</span></div>
+          </div>
+          <p class="sidebar-note">لا يتم إرسال أي بيانات تلقائياً إلى خدمات خارجية.</p>
+        </div>
+      </aside>
+
+      <main class="main-area">
+        <header class="topbar">
+          <div class="topbar-title"><h1 id="pageTitle">نظرة عامة</h1></div>
+          <div class="topbar-controls">
+            <label class="control-group" for="programSelect">
+              <span>البرنامج</span>
+              <select id="programSelect" aria-label="اختيار البرنامج"></select>
+            </label>
+            <button class="button ghost" id="refreshBtn" type="button">تحديث</button>
+          </div>
+        </header>
+
+        <div class="notice" id="notice" role="status" aria-live="polite"></div>
+
+        <section class="view active" id="view-overview">
+          <div class="overview-grid">
+            <article class="panel welcome-panel">
+              <div class="panel-title"><div><span class="panel-kicker">إدارة العمل</span><h2>مساحة نُبل المحلية</h2></div><span class="title-mark">N</span></div>
+              <p>راجع الأصول والسياسات والنتائج التي أدخلها فريقك. لا تشغّل هذه اللوحة فحوصاً على الأهداف ولا تنفذ إجراءات في الأنظمة المرتبطة.</p>
+              <div class="quick-actions">
+                <button class="button primary" type="button" data-go="findings">مراجعة النتائج <span>←</span></button>
+                <button class="button secondary" type="button" data-go="integrations">إعداد روابط الأنظمة</button>
+              </div>
+              <div class="feature-strip"><span>▣</span><div><strong>مراجعة محكومة</strong><small>أي تغيير محلي يتطلب موافقة صريحة.</small></div></div>
+            </article>
+            <article class="panel recent-panel">
+              <div class="panel-title"><div><span class="panel-kicker">حالة البيانات</span><h2>نظرة سريعة</h2></div><span class="subtle-icon">◷</span></div>
+              <div class="summary-row"><span class="summary-bullet purple"></span><span>الأصول المرتبطة بالبرنامج</span><strong id="overviewAssetCount">—</strong><small>المحفوظة محلياً</small></div>
+              <div class="summary-row"><span class="summary-bullet amber"></span><span>النتائج التي تنتظر المراجعة</span><strong id="overviewPendingCount">—</strong><small>تحتاج تحققاً بشرياً</small></div>
+              <div class="summary-row"><span class="summary-bullet green"></span><span>حالة الاتصال</span><strong class="text-green">محلي</strong></div>
+              <div class="safety-note"><span>i</span><p>النطاق المسجل مرجع للمراجعة فقط، ولا يُعد بحد ذاته تصريحاً أو تفعيلًا لفحص.</p></div>
+            </article>
+          </div>
+        </section>
+
+        <section class="view" id="view-scope" hidden>
+          <div class="section-intro"><div><p class="eyebrow">النطاق والأصول</p><h2>الأصول المسجلة للبرنامج</h2><p class="subheading">عرض النطاقات والأصول المحفوظة محلياً.</p></div><span class="count-badge" id="scopeCount">0</span></div>
+          <article class="panel table-panel">
+            <div class="table-heading"><div><h3>قائمة الأصول</h3><span>مصنفة حسب حالة النطاق</span></div><span class="table-label">محلي</span></div>
+            <div id="scopeList" class="scope-list empty-state">لا توجد أصول مسجلة لهذا البرنامج.</div>
+          </article>
+          <p class="footnote">حالة النطاق تصنيف مسجل في نُبل وليست تحققاً تلقائياً من التفويض.</p>
+        </section>
+
+        <section class="view" id="view-findings" hidden>
+          <div class="section-intro"><div><p class="eyebrow">إدارة النتائج</p><h2>النتائج بانتظار المراجعة</h2><p class="subheading">النتائج الأولية أو المحجورة التي تحتاج إلى تحقق وموافقة بشرية.</p></div><span class="count-badge amber-badge" id="pendingBadge">0</span></div>
+          <article class="panel table-panel">
+            <div class="table-heading"><div><h3>قائمة النتائج المعلقة</h3><span>تخضع للمراجعة البشرية</span></div><span class="table-label">محجوز</span></div>
+            <div id="pendingList" class="pending-list empty-state">لا توجد نتائج محجورة لهذا البرنامج.</div>
+          </article>
+          <article class="panel table-panel" style="margin-top: 14px;">
+            <div class="table-heading"><div><h3>النتائج المسجلة والمرشحة</h3><span>تشمل النتائج اليدوية والمُرقّاة من الحجر</span></div><span class="table-label">محفوظ</span></div>
+            <div id="findingsList" class="pending-list empty-state">لا توجد نتائج مسجلة لهذا البرنامج.</div>
+          </article>
+          <div class="notice-box"><strong>ملاحظة</strong><span>اعتماد أي نتيجة أو تغيير حالتها يتم عبر إجراءات نُبل المصرح بها وبموافقة المستخدم.</span></div>
+        </section>
+
+        <section class="view" id="view-analysis" hidden>
+          <div class="section-intro"><div><p class="eyebrow">التحليل والتقارير</p><h2>التحليل المحلي والتقارير</h2><p class="subheading">قراءة وتلخيص البيانات المحلية دون تشغيل فحوص خارجية.</p></div></div>
+          <div class="analysis-cards">
+            <article class="panel analysis-tool">
+              <span class="tool-symbol violet">⌁</span>
+              <div><h3>فحص التناقضات</h3><p>مقارنة السياسة المحفوظة مع الاستيرادات والتحليلات المحلية.</p></div>
+              <button class="button primary" id="runContradictionsBtn" type="button">تشغيل</button>
+            </article>
+            <article class="panel analysis-tool">
+              <span class="tool-symbol blue">⛓</span>
+              <div><h3>سلاسل النتائج</h3><p>مسودة ربط محتملة لنتائج منخفضة/متوسطة ضمن النطاق.</p></div>
+              <button class="button primary" id="runChainsBtn" type="button">تشغيل</button>
+            </article>
+            <article class="panel analysis-tool">
+              <span class="tool-symbol violet">☰</span>
+              <div><h3>خطة المراجعة المحلية</h3><p>تلخيص حالة النطاق والبيانات المحلية بخطة قابلة للتدقيق.</p></div>
+              <button class="button secondary" id="runPlanBtn" type="button">عرض</button>
+            </article>
+            <article class="panel analysis-tool">
+              <span class="tool-symbol blue">▤</span>
+              <div><h3>مسودة التقرير</h3><p>توليد مسودة Markdown من النتائج المراجعة فقط.</p></div>
+              <button class="button secondary" id="runReportBtn" type="button">صياغة</button>
+            </article>
+            <article class="panel analysis-tool">
+              <span class="tool-symbol violet">⇪</span>
+              <div><h3>الاستيرادات والتحليلات المحفوظة</h3><p>عرض سجل الملفات المستوردة وبصمات التحليل المحلي للبرنامج.</p></div>
+              <button class="button secondary" id="runImportsBtn" type="button">عرض</button>
+            </article>
+          </div>
+          <article class="panel output-panel">
+            <pre id="analysisOutput" class="analysis-output empty-state">اختر برنامجاً واضغط على أحد أدوات التحليل المحلي لعرض النتائج.</pre>
+          </article>
+        </section>
+
+        <section class="view" id="view-chat" hidden>
+          <div class="section-intro"><div><p class="eyebrow">محادثة نُبل</p><h2>المساعد المحلي</h2><p class="subheading">استعلام وإدارة محلية مرتبطة بالبرنامج المحدد دون إرسال أي بيانات لنموذج خارجي.</p></div></div>
+          <article class="panel chat-panel">
+            <div class="chat-header">
+              <span class="brand-mark small-mark">ن</span>
+              <div><strong>أوامر محلية معتمدة</strong><small>الأوامر المعدّلة للبيانات تتوقف عند بطاقة موافقة لمرة واحدة.</small></div>
+              <span class="chat-status" id="chatStatus">متصل محلياً</span>
+            </div>
+            <div class="chat-toolbar">
+              <button class="button secondary button-small chat-quick" type="button" data-cmd="اعرض البرامج">البرامج</button>
+              <button class="button secondary button-small chat-quick" type="button" data-cmd="اعرض النطاق">النطاق</button>
+              <button class="button secondary button-small chat-quick" type="button" data-cmd="راجع النتائج المحجورة">النتائج المحجورة</button>
+              <button class="button secondary button-small chat-quick" type="button" data-cmd="افحص التناقض">فحص التناقض</button>
+              <button class="button secondary button-small chat-quick" type="button" data-cmd="خطة المراجعة المحلية">خطة المراجعة</button>
+              <button class="button secondary button-small chat-quick" type="button" data-cmd="صف المكرر">فرز وحجر المكرر</button>
+            </div>
+            <div id="chatMessages" class="chat-messages"></div>
+            <div id="chatApprovalArea"></div>
+            <div id="planArea" class="plan-area"></div>
+            <form id="chatForm" class="chat-form">
+              <input id="chatInput" type="text" placeholder="اكتب أمراً محلياً، مثل: اعرض النطاق أو صف المكرر أو رق النتيجة المحجورة رقم 1" autocomplete="off">
+              <button class="button primary send-button" type="submit">إرسال</button>
+            </form>
+          </article>
+        </section>
+
+        <section class="view" id="view-integrations" hidden>
+          <div class="section-intro"><div><p class="eyebrow">الأنظمة المرتبطة</p><h2>روابط الأنظمة الخارجية</h2><p class="subheading">إدارة عناوين فتح الأنظمة المرتبطة محلياً.</p></div></div>
+          <div class="integrations-grid">
+            <article class="panel">
+              <h3>reNgine</h3>
+              <p id="rengineState">غير مضبوط</p>
+              <input id="rengineUrl" type="url" placeholder="https://rengine.local">
+              <div class="quick-actions">
+                <button class="button primary" id="saveRengine" type="button">حفظ</button>
+                <a class="button secondary" id="openRengine" href="#" target="_blank" rel="noopener noreferrer">فتح</a>
+              </div>
+            </article>
+            <article class="panel">
+              <h3>DefectDojo</h3>
+              <p id="defectDojoState">غير مضبوط</p>
+              <input id="defectDojoUrl" type="url" placeholder="https://defectdojo.local">
+              <div class="quick-actions">
+                <button class="button primary" id="saveDefectDojo" type="button">حفظ</button>
+                <a class="button secondary" id="openDefectDojo" href="#" target="_blank" rel="noopener noreferrer">فتح</a>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <section class="view" id="view-tasks" hidden>
+          <div class="section-intro">
+            <div>
+              <p class="eyebrow">مهام العمل</p>
+              <h2>مركز المهام</h2>
+              <p class="subheading">قائمة بالمهام التي تتطلب معالجة أو متابعة من المستخدم.</p>
+            </div>
+          </div>
+          <article class="panel table-panel">
+            <div class="table-heading">
+              <div>
+                <h3>قائمة المهام النشطة</h3>
+                <span>منسقة حسب الأولوية المحلية</span>
+              </div>
+              <span class="table-label">محلية</span>
+            </div>
+            <div id="tasks-list" class="tasks-list empty-state">لا توجد مهام نشطة حالياً.</div>
+          </article>
+        </section>
+
+        <section class="view" id="view-approvals" hidden>
+          <div class="section-intro">
+            <div>
+              <p class="eyebrow">حوكمة العمل</p>
+              <h2>مركز الموافقات</h2>
+              <p class="subheading">العمليات التي توقفت بانتظار قرارك الصريح (موافقة/رفض).</p>
+            </div>
+            <span class="count-badge amber-badge" id="approvalBadge">0</span>
+          </div>
+          <article class="panel table-panel">
+            <div class="table-heading">
+              <div>
+                <h3>قائمة الموافقات المعلقة</h3>
+                <span>تتطلب تدخل بشري</span>
+              </div>
+              <span class="table-label">بحاجة إلى مراجعة</span>
+            </div>
+            <div id="approval-list" class="pending-list empty-state">لا توجد عمليات تتطلب موافقة حالياً.</div>
+          </article>
+        </section>
+
+        <section class="view" id="view-policy" hidden>
+          <div class="section-intro">
+            <div>
+              <p class="eyebrow">حوكمة الأتمتة</p>
+              <h2>إعدادات الموافقات والسياسات</h2>
+              <p class="subheading">الوضع الافتراضي: موافقة تلقائية على العمليات المسموح بها، وطلب موافقة صريحة على العمليات الحسّاسة. لا يمكن لأي إعداد تجاوز النطاق أو العمليات المحظورة أو الموافقات المستقلة الإلزامية.</p>
+            </div>
+          </div>
+          <article class="panel policy-panel">
+            <div class="policy-field">
+              <label for="policyMode">وضع الأتمتة</label>
+              <select id="policyMode"></select>
+              <small>manual: موافقة على كل شيء، semi_auto: الافتراضي، auto_within_delegation: أتمتة أوسع ضمن التفويض.</small>
+            </div>
+            <div class="policy-field">
+              <span class="policy-label">طلب موافقة حسب مستوى الخطر</span>
+              <div class="policy-toggles">
+                <label><input type="checkbox" id="policyRiskLow"> منخفض</label>
+                <label><input type="checkbox" id="policyRiskMedium"> متوسط</label>
+                <label><input type="checkbox" id="policyRiskHigh"> مرتفع</label>
+                <label class="locked"><input type="checkbox" id="policyRiskCritical" checked disabled> حرج (إلزامي)</label>
+              </div>
+            </div>
+            <div class="policy-field">
+              <span class="policy-label">الحدود</span>
+              <div class="policy-limits">
+                <label>أقصى طلبات/مهمة <input type="number" min="1" id="policyMaxRequests"></label>
+                <label>أقصى ثوانٍ/مهمة <input type="number" min="1" id="policyMaxSeconds"></label>
+                <label>أقصى محاولات <input type="number" min="1" id="policyMaxRetries"></label>
+              </div>
+            </div>
+            <div class="policy-field">
+              <span class="policy-label">تجاوزات الأدوات (auto/approval/forbidden)</span>
+              <div id="policyToolOverrides" class="policy-overrides"></div>
+              <button class="button secondary button-small" id="policyAddOverride" type="button">إضافة أداة</button>
+            </div>
+            <div class="policy-field">
+              <label for="policyReason">سبب التعديل (اختياري)</label>
+              <input type="text" id="policyReason" placeholder="مثال: تفويض فحوص منخفضة المخاطر">
+            </div>
+            <div class="button-row">
+              <button class="button primary" id="policySave" type="button">حفظ السياسة</button>
+              <button class="button secondary" id="policyReset" type="button">استعادة الافتراضي</button>
+            </div>
+          </article>
+          <article class="panel table-panel" style="margin-top: 14px;">
+            <div class="table-heading"><div><h3>سجل تغييرات السياسة</h3><span>مُدقّق محلياً</span></div><span class="table-label">تدقيق</span></div>
+            <div id="policyHistory" class="pending-list empty-state">لا توجد تغييرات مسجلة.</div>
+          </article>
+        </section>
+
+        <footer class="footer-note">نُبل يحفظ بياناته محلياً. جميع التحليلات والنتائج تحتاج إلى مراجعة بشرية.</footer>
+      </main>
+    </div>
+  </body>
+</html>

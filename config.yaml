@@ -1,0 +1,39 @@
+# إعدادات نُبل الافتراضية (مرجع فقط — لا يقرأه التطبيق)
+# الإعدادات الفعلية تُحفظ في QSettings وقاعدة SQLite تحت AppLocalDataLocation.
+language: ar
+mode: passive_local_only
+
+database:
+  engine: sqlite
+  storage_location: AppLocalDataLocation
+  schema_version: 9
+
+security:
+  network_active_scanning: active_safe_only
+  require_human_approval: true
+  sandboxie_box: Nubl_Isolated
+  max_import_bytes: 10485760
+  max_import_records: 5000
+
+active_safe:
+  enabled: true
+  technique_class: active-safe
+  rate_limit: 1 req/s
+  capability_ttl_minutes: 30
+  checks:
+    - check_security_headers
+    - check_tls_config
+    - check_dns_records
+  results_go_to: pending_findings
+
+ai_providers:
+  key_storage: WindowsCredentialManager
+  default_local_provider: Ollama
+  ollama_endpoint: http://127.0.0.1:11434
+  daily_cost_limit_usd: 0
+
+ui:
+  framework: PySide6
+  theme: dark
+  rtl: true
+  web_bridge_host: 127.0.0.1

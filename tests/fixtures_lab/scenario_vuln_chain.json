@@ -1,0 +1,29 @@
+{
+  "scope": "https://app.example.test",
+  "findings": [
+    {
+      "title": "Authentication control observation",
+      "description": "A manually reviewed note about an authentication boundary.",
+      "severity": "low",
+      "status": "verified",
+      "confidence": "high",
+      "scope_reference": "https://app.example.test/api/session"
+    },
+    {
+      "title": "Access control observation",
+      "description": "A manually reviewed note about an authorization boundary.",
+      "severity": "low",
+      "status": "verified",
+      "confidence": "high",
+      "scope_reference": "https://app.example.test/api/profile"
+    },
+    {
+      "title": "Data exposure observation",
+      "description": "A manually reviewed note about returned data minimization.",
+      "severity": "medium",
+      "status": "reported",
+      "confidence": "high",
+      "scope_reference": "https://app.example.test/api/export"
+    }
+  ]
+}

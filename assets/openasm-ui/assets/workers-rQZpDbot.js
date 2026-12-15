@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{t}from"./list-workers-DezHjtd7.js";var n=e(),r=()=>(0,n.jsx)(n.Fragment,{children:(0,n.jsx)(t,{scope:`workspace`})}),i=()=>(0,n.jsx)(r,{});export{i as component};

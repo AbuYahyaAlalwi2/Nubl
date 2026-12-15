@@ -1,0 +1,33 @@
+{
+  "findings": [
+    {
+      "title": "Repeated status response",
+      "category": "http-observation",
+      "description": "First copy of a repeated local record.",
+      "url": "https://app.example.test/api/status"
+    },
+    {
+      "title": "Repeated status response",
+      "category": "http-observation",
+      "description": "Second copy of a repeated local record.",
+      "url": "https://app.example.test/api/status"
+    },
+    {
+      "title": "Generic error page",
+      "category": "response-comparison",
+      "description": "Saved baseline and probe responses match.",
+      "url": "https://app.example.test/api/error",
+      "baseline_response": "Not found",
+      "probe_response": "Not found"
+    },
+    {
+      "title": "Changed local response",
+      "category": "response-comparison",
+      "description": "The imported baseline and probe response fingerprints differ.",
+      "url": "https://app.example.test/api/item",
+      "severity": "low",
+      "baseline_response": "{\"state\":\"empty\"}",
+      "probe_response": "{\"state\":\"different\"}"
+    }
+  ]
+}

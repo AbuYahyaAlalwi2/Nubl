@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.py[cod]
+dist/
+build/
+.screenshots/
+.tmp/
+*.db
+*.sqlite
+*.sqlite3
+*.pre-migration-*.zip
