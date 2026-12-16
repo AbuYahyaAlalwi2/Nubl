@@ -6,7 +6,9 @@
 
 ## التثبيت والتشغيل
 
-للتثبيت العادي، شغّل `dist\Nubl-Setup.exe` ثم افتح Nubl من الاختصار. يلزم أن تكون خدمات OpenASM المحلية في Docker Desktop مفعّلة؛ طريقة تشغيلها موضحة في [OPENASM-LOCAL.md](OPENASM-LOCAL.md).
+للتشغيل اليومي دون فتح Terminal، استخدم اختصار `Nubl` على سطح المكتب. يبدأ المشغّل Docker Desktop والخدمات المحلية ثم يفتح التطبيق. عند تشغيله لأول مرة بعد إعادة تشغيل Windows، انتظر حتى يجهز Docker Desktop.
+
+للتثبيت العادي، شغّل `dist\Nubl-Setup.exe` ثم افتح Nubl من الاختصار. طريقة تشغيل خدمات OpenASM المحلية موضحة في [OPENASM-LOCAL.md](OPENASM-LOCAL.md).
 
 للتشغيل من المصدر، ثبّت Python 3.10 أو أحدث، ثم افتح PowerShell داخل مجلد `Nubl` ونفّذ:
 
