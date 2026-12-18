@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{t}from"./detail-worker-CiHyVn5T.js";var n=e();function r(){return(0,n.jsx)(t,{context:`admin`})}var i=r;export{i as component};

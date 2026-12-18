@@ -11,6 +11,7 @@
   };
   const viewTitles = {
     overview: "نظرة عامة",
+    programs: "برامج المكافآت",
     scope: "النطاق والأصول",
     findings: "إدارة النتائج",
     analysis: "التحليل والتقارير",
@@ -106,6 +107,7 @@
     if (["overview", "scope", "findings", "chat", "tasks", "approvals"].includes(name)) {
       await loadProgramData();
     }
+    if (name === "programs") await loadRewardHub();
     if (name === "chat") {
       await loadChatMessages();
       await loadTaskPlans();
@@ -351,7 +353,7 @@
       });
       setNotice(
         decision === "approved"
-          ? "تمت الموافقة على الخطة؛ ستُنفّذ الخطوات المسموح بها فقط."
+          ? "تمت الموافقة على الخطة وتسجيل القرار؛ لا يبدأ ذلك فحصاً أو تنفيذ خطوات."
           : decision === "rejected"
             ? "تم رفض الخطة؛ لن تُنفّذ أي خطوة."
             : "أُعيدت الخطة إلى مرحلة التخطيط؛ عدّل الطلب للحصول على إصدار جديد."
@@ -490,6 +492,7 @@
       return;
     }
     setNotice("جارٍ تنفيذ الأمر المحلي...");
+    showChatThinking(thinkingStateFor(message));
     try {
       const payload = {
         message,
@@ -514,7 +517,110 @@
       await loadChatMessages();
     } catch (err) {
       setNotice(err.message || String(err), true);
+    } finally {
+      hideChatThinking();
     }
+  }
+
+  function thinkingStateFor(message) {
+    const normalized = String(message || "").toLowerCase();
+    if (normalized.includes("بحث") || normalized.includes("اكتشف") || normalized.includes("استكشف")) return "نُبل يبحث في المصادر ويقارن الإشارات...";
+    if (normalized.includes("تحقق") || normalized.includes("افحص") || normalized.includes("تأكد")) return "نُبل يتحقق من النطاق والسياسة...";
+    if (normalized.includes("حلل") || normalized.includes("تحليل") || normalized.includes("تقرير")) return "نُبل يحلل الأدلة ويبني خلاصة قابلة للمراجعة...";
+    return "نُبل يجهّز العملية...";
+  }
+
+  function showChatThinking(text) {
+    const box = el("chatThinking");
+    if (!box) return;
+    const label = el("chatThinkingText");
+    if (label) label.textContent = text || "نُبل يفكر...";
+    box.classList.remove("thinking-search", "thinking-verify", "thinking-analysis");
+    const value = String(text || "");
+    box.classList.add(value.includes("يبحث") ? "thinking-search" : value.includes("يتحقق") ? "thinking-verify" : value.includes("يحلل") ? "thinking-analysis" : "thinking-scan");
+    box.hidden = false;
+    box.classList.add("is-active");
+  }
+
+  function hideChatThinking() {
+    const box = el("chatThinking");
+    if (!box) return;
+    box.hidden = true;
+    box.classList.remove("is-active");
+  }
+
+  const rewardNames = { hackerone: "HackerOne", bugcrowd: "Bugcrowd", yeswehack: "YesWeHack", intigriti: "Intigriti" };
+  const rewardDescriptions = { hackerone: "برامج واسعة مع نطاقات وسياسات مفصلة", bugcrowd: "اكتشاف برامج حسب منطقة الحساب", yeswehack: "برامج أوروبية وعالمية للباحثين", intigriti: "برامج تتطلب قراءة دقيقة للدستور" };
+
+  function renderRewardIntegrations(items) {
+    const target = el("rewardIntegrations");
+    const source = el("rewardSource");
+    if (!target) return;
+    target.replaceChildren();
+    if (source) source.replaceChildren(new Option("كل المصادر المرتبطة", ""));
+    for (const item of items || []) {
+      const id = item.integration_id;
+      const card = document.createElement("article");
+      card.className = "panel reward-card";
+      const connected = item.status === "connected";
+      card.innerHTML = `<div class="reward-card-head"><span class="reward-logo">${(rewardNames[id] || id).slice(0, 2)}</span><div><h3>${rewardNames[id] || id}</h3><p>${rewardDescriptions[id] || "مصدر برامج مكافآت"}</p></div><span class="reward-state ${connected ? "connected" : ""}">${connected ? "مرتبط" : "غير مربوط"}</span></div><div class="reward-actions"><button class="button ${connected ? "secondary" : "primary"} reward-connect" data-id="${id}">${connected ? "اختبار الاتصال" : "ربط الحساب"}</button>${connected ? `<button class="button ghost reward-discover" data-id="${id}">استكشاف</button>` : ""}</div>`;
+      target.append(card);
+      if (source && connected) source.append(new Option(rewardNames[id] || id, id));
+    }
+    target.querySelectorAll(".reward-connect").forEach((button) => button.addEventListener("click", () => connectReward(button.dataset.id, button)));
+    target.querySelectorAll(".reward-discover").forEach((button) => button.addEventListener("click", () => discoverRewards(button.dataset.id)));
+  }
+
+  async function loadRewardHub() {
+    try {
+      const data = await api("/api/integrations/status");
+      renderRewardIntegrations(data.integrations || []);
+      const overview = await api("/api/opportunities").catch(() => ({ results: [] }));
+      renderOpportunities(overview.results || []);
+    } catch (err) { setNotice(err.message || String(err), true); }
+  }
+
+  async function connectReward(id, button) {
+    if (button.textContent.includes("اختبار")) {
+      try { await api("/api/integrations/test", { method: "POST", body: JSON.stringify({ integration_id: id }) }); setNotice(`تم اختبار اتصال ${rewardNames[id] || id}.`); await loadRewardHub(); } catch (err) { setNotice(err.message || String(err), true); }
+      return;
+    }
+    const tokenValue = window.prompt(`أدخل رمز API الخاص بـ ${rewardNames[id] || id}. سيُحفظ في Windows Credential Manager ولا يُعرض في الواجهة.`);
+    if (!tokenValue) return;
+    const extra = id === "hackerone" ? { username: window.prompt("اسم مستخدم HackerOne") || "" } : id === "bugcrowd" ? { region: window.prompt("منطقة Bugcrowd: us أو eu", "us") || "us" } : {};
+    try { await api("/api/integrations/connect", { method: "POST", body: JSON.stringify({ integration_id: id, api_token: tokenValue, ...extra }) }); setNotice(`تم ربط ${rewardNames[id] || id}. اختبر الاتصال ثم ابدأ الاستكشاف.`); await loadRewardHub(); } catch (err) { setNotice(err.message || String(err), true); }
+  }
+
+  function renderOpportunities(results) {
+    const target = el("opportunityList");
+    const count = el("opportunityCount");
+    if (!target) return;
+    target.replaceChildren();
+    if (count) count.textContent = String((results || []).length);
+    if (!results?.length) { target.textContent = "لا توجد نتائج مكتشفة بعد."; target.className = "opportunity-list empty-state"; return; }
+    target.className = "opportunity-list";
+    for (const item of results) {
+      const candidate = item.candidate || item;
+      const assessment = item.assessment || {};
+      const row = document.createElement("div"); row.className = "opportunity-row";
+      const score = assessment.score_interval ? `${assessment.score_interval[0]}–${assessment.score_interval[1]}` : "—";
+      row.innerHTML = `<div><strong>${candidate.name || "برنامج بلا اسم"}</strong><small>${rewardNames[candidate.integration_id] || candidate.integration_id || "مصدر"} · ${candidate.handle || ""}</small></div><span class="opportunity-score">${score}</span><a class="button secondary button-small" href="${candidate.program_url || "#"}" target="_blank" rel="noopener noreferrer">فتح السياسة</a><button class="button primary button-small import-opportunity" data-id="${candidate.integration_id || ""}" data-external="${candidate.external_program_id || ""}">إضافة لنُبل</button>`;
+      target.append(row);
+    }
+    target.querySelectorAll(".import-opportunity").forEach((button) => button.addEventListener("click", () => importOpportunity(button.dataset.id, button.dataset.external)));
+  }
+
+  async function discoverRewards(integrationId = "") {
+    const query = el("rewardQuery")?.value || "";
+    const mode = el("rewardMode")?.value || "smart";
+    const source = integrationId || el("rewardSource")?.value || "";
+    if (!source) { setNotice("اختر مصدراً مرتبطاً أولاً.", true); return; }
+    const target = el("opportunityList"); if (target) target.textContent = "جارٍ استكشاف البرامج وتطبيق الدستور...";
+    try { const data = await api("/api/opportunities/discover", { method: "POST", body: JSON.stringify({ integration_id: source, query, mode }) }); renderOpportunities(data.results || []); setNotice(`اكتمل الاستكشاف: ${data.matched_count || 0} نتيجة قابلة للمراجعة.`); } catch (err) { setNotice(err.message || String(err), true); }
+  }
+
+  async function importOpportunity(integrationId, externalProgramId) {
+    try { await api("/api/opportunities/import", { method: "POST", body: JSON.stringify({ integration_id: integrationId, external_program_id: externalProgramId }) }); setNotice("تمت إضافة البرنامج ومزامنة تفاصيل النطاق. راجعه قبل الاستخدام."); await loadRewardHub(); } catch (err) { setNotice(err.message || String(err), true); }
   }
 
   async function runAnalysis(kind) {
@@ -843,6 +949,7 @@
     await loadProgramData();
   });
   el("refreshBtn")?.addEventListener("click", refresh);
+  el("discoverBtn")?.addEventListener("click", () => discoverRewards());
   el("chatForm")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = el("chatInput");

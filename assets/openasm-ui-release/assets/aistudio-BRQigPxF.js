@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{j as t}from"./queries-Dthz6KCw.js";import{L as n}from"./index-D1U_8gvv.js";import{t as r}from"./agents-landing-C530yhbX.js";var i=e(),a=function(){let{mode:e}=n.useSearch();return(0,i.jsx)(r,{initialAgentMode:e===`agent`?t.agent:t.ask})};export{a as component};

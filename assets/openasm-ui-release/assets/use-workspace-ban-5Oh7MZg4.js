@@ -1,0 +1,1 @@
+import{n as e}from"./useWorkspaceSelector-BuSHTgFl.js";function t(e){let t=e?.isBanned===!0;return{isBanned:t,reason:t?e?.banReason??null:null,expiresAt:t?e?.banExpires??null:null,workspaceId:e?.id??null}}function n(){let{workspaces:n,selectedWorkspace:r}=e();return t(n.find(e=>e.id===r))}export{n as t};

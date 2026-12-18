@@ -1,0 +1,21 @@
+{
+  "name": "Nubl",
+  "short_name": "Nubl",
+  "description": "",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#2563eb",
+  "orientation": "portrait-primary",
+  "lang": "en",
+  "icons": [
+    {
+      "src": "/nubl_logo_transparent.png",
+      "sizes": "680x680",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

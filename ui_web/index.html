@@ -5,8 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <title>نُبل | مركز إدارة الثغرات</title>
-    <link rel="stylesheet" href="/ui_web/app.css">
-    <script src="/ui_web/app.js" defer></script>
+    <link rel="stylesheet" href="/nubl/app.css">
+    <script src="/nubl/app.js" defer></script>
   </head>
   <body>
     <div class="app-shell">
@@ -19,6 +19,7 @@
         <div class="workspace-label">مساحة العمل <span class="workspace-dot"></span></div>
         <nav class="main-nav" aria-label="التنقل الرئيسي">
           <button class="nav-item active" type="button" data-view="overview"><span class="nav-icon">⌂</span>نظرة عامة</button>
+          <button class="nav-item" type="button" data-view="programs"><span class="nav-icon">✦</span>برامج المكافآت</button>
           <button class="nav-item" type="button" data-view="scope"><span class="nav-icon">◎</span>النطاق والأصول</button>
           <button class="nav-item" type="button" data-view="findings"><span class="nav-icon">▤</span>إدارة النتائج</button>
           <button class="nav-item" type="button" data-view="analysis"><span class="nav-icon">⌁</span>التحليل والتقارير</button>
@@ -58,12 +59,13 @@
           <div class="overview-grid">
             <article class="panel welcome-panel">
               <div class="panel-title"><div><span class="panel-kicker">إدارة العمل</span><h2>مساحة نُبل المحلية</h2></div><span class="title-mark">N</span></div>
-              <p>راجع الأصول والسياسات والنتائج التي أدخلها فريقك. لا تشغّل هذه اللوحة فحوصاً على الأهداف ولا تنفذ إجراءات في الأنظمة المرتبطة.</p>
+              <p class="hero-lead">منصة هادئة لاكتشاف البرامج، فهم شروطها، ثم تحويلها إلى خطة فحص محكومة.</p>
+              <p>ابدأ بخطوة بسيطة: اربط حساباتك، دع نُبل يستكشف البرامج المتاحة، ثم راجع الدستور والنطاق قبل أي تحليل.</p>
               <div class="quick-actions">
-                <button class="button primary" type="button" data-go="findings">مراجعة النتائج <span>←</span></button>
-                <button class="button secondary" type="button" data-go="integrations">إعداد روابط الأنظمة</button>
+                <button class="button primary" type="button" data-go="programs">استكشاف البرامج <span>←</span></button>
+                <button class="button secondary" type="button" data-go="analysis">فتح أدوات التحليل</button>
               </div>
-              <div class="feature-strip"><span>▣</span><div><strong>مراجعة محكومة</strong><small>أي تغيير محلي يتطلب موافقة صريحة.</small></div></div>
+              <div class="hero-pillars"><span>اكتشاف</span><span>تصفية بالدستور</span><span>تحليل عميق</span><span>موافقة بشرية</span></div>
             </article>
             <article class="panel recent-panel">
               <div class="panel-title"><div><span class="panel-kicker">حالة البيانات</span><h2>نظرة سريعة</h2></div><span class="subtle-icon">◷</span></div>
@@ -73,6 +75,17 @@
               <div class="safety-note"><span>i</span><p>النطاق المسجل مرجع للمراجعة فقط، ولا يُعد بحد ذاته تصريحاً أو تفعيلًا لفحص.</p></div>
             </article>
           </div>
+        </section>
+
+        <section class="view" id="view-programs" hidden>
+          <div class="section-intro"><div><p class="eyebrow">اكتشاف الفرص</p><h2>برامج المكافآت</h2><p class="subheading">اربط حساباتك ثم استكشف البرامج المتاحة. لا يتم اختيار أي نطاق أو تشغيل فحص قبل مراجعتك.</p></div><span class="count-badge" id="opportunityCount">0</span></div>
+          <div class="reward-steps"><span class="reward-step active"><b>1</b> اربط الحساب</span><span class="reward-step"><b>2</b> استكشف</span><span class="reward-step"><b>3</b> راجع الدستور</span><span class="reward-step"><b>4</b> أضف إلى نُبل</span></div>
+          <div id="rewardIntegrations" class="reward-grid"></div>
+          <article class="panel discover-panel">
+            <div class="table-heading"><div><h3>استكشاف البرامج</h3><span>فلترة محلية حسب التوافق والوضوح وحداثة النطاق</span></div><span class="table-label">قراءة فقط</span></div>
+            <div class="discover-controls"><select id="rewardSource"><option value="">كل المصادر المرتبطة</option></select><input id="rewardQuery" type="search" placeholder="ابحث عن برنامج أو مجال أو تقنية"><select id="rewardMode"><option value="smart">اختيار ذكي</option><option value="manual">مطابقة مباشرة</option></select><button class="button primary" id="discoverBtn" type="button">ابدأ الاستكشاف</button></div>
+            <div id="opportunityList" class="opportunity-list empty-state">اربط حساباً ثم ابدأ الاستكشاف.</div>
+          </article>
         </section>
 
         <section class="view" id="view-scope" hidden>
@@ -147,6 +160,7 @@
               <button class="button secondary button-small chat-quick" type="button" data-cmd="خطة المراجعة المحلية">خطة المراجعة</button>
               <button class="button secondary button-small chat-quick" type="button" data-cmd="صف المكرر">فرز وحجر المكرر</button>
             </div>
+            <div id="chatThinking" class="chat-thinking" hidden><span class="thinking-indicator scan-indicator" aria-hidden="true"></span><span id="chatThinkingText">نُبل يفهم الطلب...</span></div>
             <div id="chatMessages" class="chat-messages"></div>
             <div id="chatApprovalArea"></div>
             <div id="planArea" class="plan-area"></div>

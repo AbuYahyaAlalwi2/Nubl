@@ -30,6 +30,7 @@ ai_providers:
   key_storage: WindowsCredentialManager
   default_local_provider: Ollama
   ollama_endpoint: http://127.0.0.1:11434
+  openrouter_endpoint: https://openrouter.ai/api/v1
   daily_cost_limit_usd: 0
 
 ui:

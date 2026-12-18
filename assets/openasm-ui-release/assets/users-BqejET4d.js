@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{h as t}from"./useRouter-Dx6Djsjy.js";import{I as n}from"./index-DEMDQmt1.js";import{t as r}from"./list-users-BOxD12WT.js";var i=e();function a(){let e=t();return(0,i.jsx)(n,{title:e(`admin.users.title`),description:e(`admin.users.description`),children:(0,i.jsx)(r,{})})}var o=a;export{o as component};

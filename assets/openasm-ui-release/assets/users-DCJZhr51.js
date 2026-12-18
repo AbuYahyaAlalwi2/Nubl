@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{c as t}from"./i18n-dictionary-BwaaK-K6.js";import{z as n}from"./index-CyQpYM1E.js";import{t as r}from"./list-users-N43UdYe2.js";var i=e();function a(){let e=t();return(0,i.jsx)(n,{title:e(`admin.users.title`),description:e(`admin.users.description`),children:(0,i.jsx)(r,{})})}var o=a;export{o as component};

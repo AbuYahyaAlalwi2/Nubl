@@ -15,7 +15,7 @@ from core.importers.scan_importer import ScanImporter
 from core.nlp_orchestrator import NLPOrchestrator
 from dataset_exporter import DatasetExporter
 from orchestrator import Orchestrator
-from storage import Database
+from storage import SCHEMA_VERSION, Database
 from tool_registry import ToolRegistry
 from workspace import ConversationPage, is_local_command, run_local_command
 
@@ -403,7 +403,7 @@ class StageFourFinalTests(unittest.TestCase):
         with self.db.connect() as connection:
             self.assertEqual(
                 connection.execute("PRAGMA user_version").fetchone()[0],
-                18,
+                SCHEMA_VERSION,
             )
 
     def test_arabic_local_actions_require_approval_and_remain_offline(self):

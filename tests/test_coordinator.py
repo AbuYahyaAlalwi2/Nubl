@@ -124,6 +124,20 @@ class StepStateTests(CoordinatorBase):
 
 
 class ApprovalLifecycleTests(CoordinatorBase):
+    def test_plan_cannot_disable_its_approval_gate(self):
+        unguarded = replace(
+            self._plan([read_step()]),
+            requires_human_approval=False,
+        )
+        with self.assertRaises(PlanError):
+            self.coordinator.gate.submit(unguarded)
+
+        plan = self.coordinator.gate.submit(self._plan([read_step()]))
+        self.coordinator.gate.decide(plan, "approved")
+        forged = replace(plan, requires_human_approval=False)
+        with self.assertRaises(ApprovalRefused):
+            self.coordinator.gate.guard(forged)
+
     def test_rejected_plan_is_not_executed(self):
         plan = self.coordinator.gate.submit(self._plan([read_step()]))
         self.coordinator.decide(plan, "rejected", reason="غير مرغوب")
@@ -131,6 +145,9 @@ class ApprovalLifecycleTests(CoordinatorBase):
             self.coordinator.execute(
                 "run-1", plan, executor=lambda *_: {"ok": True}
             )
+        current = self.coordinator.status(plan.plan_id)
+        self.assertEqual(current["decision"], "rejected")
+        self.assertFalse(current["approved"])
 
     def test_not_approved_plan_raises(self):
         plan = self.coordinator.gate.submit(self._plan([read_step()]))
@@ -343,6 +360,24 @@ class BridgePlanEndpointTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
 
+    def test_post_step_decision_records_independent_approval(self):
+        self.coordinator = TaskCoordinator(self.db)
+        self.coordinator.decide(self.plan, "approved")
+        status, body = self.request(
+            "POST",
+            "/api/task-plans/step-decision",
+            {
+                "plan_id": self.plan.plan_id,
+                "step_id": "s2",
+                "decision": "approved",
+            },
+        )
+        self.assertEqual(status, 200)
+        view = json.loads(body)
+        step = next(item for item in view["steps"] if item["id"] == "s2")
+        self.assertEqual(step["state"], "approved")
+        self.assertTrue(step["note"].startswith("human_operation_approved:"))
+
     def test_plan_view_matches_gate_state(self):
         gate = PlanApprovalGate(self.db)
         view = plan_view(self.plan, gate)
@@ -389,6 +424,97 @@ class PolicyIntegrationTests(CoordinatorBase):
             executor=lambda run, p, s, a: calls.append(s.id) or {"ok": True},
         )
         self.assertEqual(outcome["status"], "awaiting_approval")
+        self.assertEqual(calls, [])
+        self.coordinator.approve_step(plan, "s1")
+        resumed = self.coordinator.execute(
+            "run-1",
+            plan,
+            executor=lambda run, p, s, a: calls.append(s.id) or {"ok": True},
+        )
+        self.assertEqual(resumed["status"], "completed")
+        self.assertEqual(calls, ["s1"])
+
+    def test_auto_mode_approves_only_offline_local_review_plans(self):
+        self.coordinator.policy.update(
+            {"automation_mode": "auto_within_delegation"}
+        )
+        local_plan = self._plan(
+            [
+                PlanStep(
+                    id="local",
+                    title="مراجعة محلية",
+                    tool="analyze_saved_policy",
+                    technique_class="local_review",
+                    risk=RiskLevel.LOW,
+                    impact=ImpactKind.READ_ONLY,
+                    expected_requests=0,
+                )
+            ]
+        )
+        local_view = self.coordinator.submit(local_plan)
+        self.assertTrue(local_view["approved"])
+        self.assertTrue(local_view["auto_approved"])
+        self.assertEqual(
+            self.db.plan_decision(local_view["plan_id"])["approver"],
+            "automation_policy",
+        )
+
+        active_plan = self._plan(
+            [
+                PlanStep(
+                    id="active",
+                    title="فحص نشط",
+                    tool="active_probe",
+                    technique_class="active-safe",
+                    risk=RiskLevel.LOW,
+                    impact=ImpactKind.READ_ONLY,
+                    expected_requests=1,
+                )
+            ]
+        )
+        active_view = self.coordinator.submit(active_plan)
+        self.assertFalse(active_view["approved"])
+        self.assertFalse(active_view["auto_approved"])
+
+    def test_auto_approval_is_invalidated_when_the_mode_changes(self):
+        self.coordinator.policy.update(
+            {"automation_mode": "auto_within_delegation"}
+        )
+        plan = self._plan(
+            [
+                PlanStep(
+                    id="local",
+                    title="مراجعة محلية",
+                    tool="analyze_saved_policy",
+                    technique_class="local_review",
+                    risk=RiskLevel.LOW,
+                    impact=ImpactKind.READ_ONLY,
+                    expected_requests=0,
+                )
+            ]
+        )
+        view = self.coordinator.submit(plan)
+        self.assertTrue(view["auto_approved"])
+        stored_plan = self.coordinator.gate.restore(view["plan_id"])["plan"]
+        self.coordinator.policy.update({"automation_mode": "semi_auto"})
+        with self.assertRaises(ApprovalRefused):
+            self.coordinator.execute(
+                "run-1", stored_plan, executor=lambda *_: {"ok": True}
+            )
+
+    def test_rejecting_an_operation_stops_the_plan(self):
+        plan = self.coordinator.gate.submit(self._plan([read_step("s1")]))
+        self.coordinator.policy.update({"automation_mode": "manual"})
+        self.coordinator.decide(plan, "approved")
+        self.coordinator.decide_step(plan, "s1", "rejected")
+        calls = []
+        outcome = self.coordinator.execute(
+            "run-1",
+            plan,
+            executor=lambda *args: calls.append(args[2].id),
+        )
+        self.assertEqual(outcome["status"], "cancelled")
+        self.assertEqual(outcome["reason"], "operation_rejected")
         self.assertEqual(calls, [])
 
     def test_forbidden_tool_fails_without_execution(self):

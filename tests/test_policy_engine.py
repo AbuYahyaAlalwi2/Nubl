@@ -23,12 +23,22 @@ class PolicyEngineBase(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def request(self, tool, risk="low", impact="read_only", external=False):
+    def request(
+        self,
+        tool,
+        risk="low",
+        impact="read_only",
+        external=False,
+        technique_class="local_review",
+        expected_requests=0,
+    ):
         return {
             "tool": tool,
             "risk": risk,
             "impact": impact,
             "sends_data_externally": external,
+            "technique_class": technique_class,
+            "expected_requests": expected_requests,
         }
 
 
@@ -94,6 +104,45 @@ class AutomationModeTests(PolicyEngineBase):
                 self.request("reversible_marker", impact="state_changing")
             )["requires_approval"]
         )
+
+    def test_auto_mode_requires_approval_for_network_or_active_operations(self):
+        self.engine.update({"automation_mode": "auto_within_delegation"})
+        network = self.engine.evaluate(
+            self.request(
+                "passive_lookup",
+                technique_class="passive",
+                expected_requests=1,
+            )
+        )
+        active = self.engine.evaluate(
+            self.request("active_probe", technique_class="active-safe")
+        )
+        self.assertTrue(network["requires_approval"])
+        self.assertTrue(active["requires_approval"])
+
+    def test_auto_mode_rejects_invalid_request_counts(self):
+        self.engine.update({"automation_mode": "auto_within_delegation"})
+        for expected_requests in (True, "0", 0.0):
+            with self.subTest(expected_requests=expected_requests):
+                decision = self.engine.evaluate(
+                    self.request(
+                        "list_saved_assets",
+                        expected_requests=expected_requests,
+                    )
+                )
+                self.assertFalse(decision["auto"])
+                self.assertTrue(decision["requires_approval"])
+
+    def test_manual_mode_cannot_be_overridden_by_auto_tool_setting(self):
+        self.engine.update(
+            {
+                "automation_mode": "manual",
+                "tool_overrides": {"list_saved_assets": "auto"},
+            }
+        )
+        decision = self.engine.evaluate(self.request("list_saved_assets"))
+        self.assertFalse(decision["auto"])
+        self.assertTrue(decision["requires_approval"])
 
 
 class OverrideTests(PolicyEngineBase):

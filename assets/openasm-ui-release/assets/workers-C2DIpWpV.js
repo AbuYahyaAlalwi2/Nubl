@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{t}from"./list-workers-DmKBoELk.js";var n=e();function r(){return(0,n.jsx)(t,{scope:`cloud`})}var i=r;export{i as component};

@@ -1,0 +1,1 @@
+var e=27e5;function t(e){return typeof e!=`string`||e.length===0?null:/^(https?:\/\/|data:|blob:)/.test(e)?e:e.startsWith(`/`)?`${window.location.origin}${e}`:e}function n(t){return typeof t!=`number`||!Number.isFinite(t)||t<=0?e:Math.min(e,Math.floor(t*1e3*.8))}export{t as n,n as t};

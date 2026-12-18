@@ -2,8 +2,12 @@ import http.client
 import json
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from core.integrations.models import BUG_BOUNTY_INTEGRATION_IDS, ImportedProgram
+from core.integrations.repository import IntegrationRepository, utc_now
+from core.integrations.service import IntegrationOperationError
 from core.local_api_bridge import LocalApiBridge
 from storage import Database
 
@@ -106,25 +110,311 @@ class LocalApiBridgeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(json.loads(body)["network_enabled"])
 
-    def test_local_desktop_session_can_be_created_without_password(self):
-        self.bridge.auth.create_owner(
-            "Local owner",
-            "owner@example.test",
-            "long-local-passphrase",
+    def test_opportunity_profiles_endpoint_returns_active_versioned_constitution(self):
+        status, _content_type, body = self.request(
+            "GET",
+            "/api/opportunity-profiles",
         )
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual(payload["profile"]["profile_id"], "saudi-web-api")
+        self.assertTrue(payload["profile"]["is_active"])
+        self.assertEqual(payload["profile"]["version"], 1)
+        self.assertEqual(payload["profile"]["config"]["weights"]["competition"], 25)
+        self.assertEqual(payload["profiles"][0]["profile_id"], "saudi-web-api")
+
+    def test_constitution_versions_can_be_restored_as_a_new_active_version(self):
+        status, _content_type, body = self.request(
+            "GET",
+            "/api/opportunity-profiles",
+        )
+        self.assertEqual(status, 200)
+        config = json.loads(body)["profile"]["config"]
+        config["weights"]["competition"] = 20
+        config["weights"]["scope_fit"] = 25
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/opportunity-profiles",
+            {"profile_id": "saudi-web-api", "config": config},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["version"], 2)
+
+        status, _content_type, body = self.request(
+            "GET",
+            "/api/opportunity-profiles/versions?profile_id=saudi-web-api",
+        )
+        self.assertEqual(status, 200)
+        versions = json.loads(body)["versions"]
+        self.assertEqual([item["version"] for item in versions], [1, 2])
 
         status, _content_type, body = self.request(
             "POST",
-            "/api/auth/local-session",
-            {},
+            "/api/opportunity-profiles/restore",
+            {"profile_id": "saudi-web-api", "version": 1},
+        )
+        self.assertEqual(status, 200)
+        restored = json.loads(body)
+        self.assertEqual(restored["version"], 3)
+        self.assertTrue(restored["is_active"])
+        self.assertEqual(restored["config"]["weights"]["competition"], 25)
+
+    def test_integration_status_is_authenticated_and_contains_no_credentials(self):
+        repository = IntegrationRepository(self.db)
+        repository.save_connection(
+            "hackerone",
+            "Bug Bounty Platforms",
+            "researcher-name-must-not-be-returned",
+        )
+        repository.set_test_result(
+            "hackerone",
+            False,
+            "authentication_failed",
+            "secret-token-must-not-be-returned",
+        )
+        repository.save_connection(
+            "bugcrowd",
+            "Bug Bounty Platforms",
+            "us",
+        )
+        repository.set_test_result("bugcrowd", True)
+        repository.record_error(
+            "yeswehack",
+            "permission_denied",
+            "private failure detail must not be returned",
+        )
+
+        status, _content_type, _body = self.request(
+            "GET",
+            "/api/integrations/status",
+            token=False,
+            origin="http://127.0.0.1:3000",
+        )
+        self.assertEqual(status, 401)
+
+        status, _content_type, body = self.request(
+            "GET",
+            "/api/integrations/status",
+            origin="http://127.0.0.1:3000",
         )
 
         self.assertEqual(status, 200)
-        result = json.loads(body)
-        self.assertEqual(result["user"]["email"], "owner@example.test")
-        self.assertIsNotNone(
-            self.bridge.auth.restore(result["token"]),
+        self.assertEqual(
+            self.last_headers.get("Access-Control-Allow-Origin"),
+            "http://127.0.0.1:3000",
         )
+        payload = json.loads(body)
+        self.assertEqual(
+            [item["integration_id"] for item in payload["integrations"]],
+            list(BUG_BOUNTY_INTEGRATION_IDS),
+        )
+        statuses = {
+            item["integration_id"]: item for item in payload["integrations"]
+        }
+        self.assertEqual(statuses["hackerone"]["status"], "error")
+        self.assertEqual(
+            statuses["hackerone"]["last_error_code"], "authentication_failed"
+        )
+        self.assertEqual(statuses["bugcrowd"]["status"], "connected")
+        self.assertTrue(statuses["bugcrowd"]["last_test_at"])
+        self.assertEqual(statuses["yeswehack"]["status"], "error")
+        self.assertEqual(
+            statuses["yeswehack"]["last_error_code"], "permission_denied"
+        )
+        self.assertEqual(statuses["intigriti"]["status"], "disconnected")
+        response_text = body.decode("utf-8")
+        self.assertNotIn("researcher-name-must-not-be-returned", response_text)
+        self.assertNotIn("secret-token-must-not-be-returned", body.decode("utf-8"))
+        self.assertNotIn(
+            "private failure detail must not be returned", response_text
+        )
+
+    def test_integration_actions_test_real_connection_and_disconnect(self):
+        class FakeIntegrationService:
+            def __init__(self):
+                self.test_calls = 0
+                self.disconnect_calls = 0
+
+            def test_connection(self):
+                self.test_calls += 1
+                return {"connected": True}
+
+            def disconnect(self):
+                self.disconnect_calls += 1
+
+        service = FakeIntegrationService()
+        self.bridge.register_integration_services({"hackerone": service})
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/integrations/test",
+            {"integration_id": "hackerone"},
+            token=False,
+        )
+        self.assertEqual(status, 401)
+
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/integrations/test",
+            {"integration_id": "hackerone"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["connected"])
+        self.assertEqual(service.test_calls, 1)
+
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/integrations/disconnect",
+            {"integration_id": "hackerone"},
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["disconnected"])
+        self.assertEqual(service.disconnect_calls, 1)
+
+    def test_hackerone_connect_uses_researcher_username_and_never_returns_token(self):
+        class FakeIntegrationService:
+            def __init__(self):
+                self.connect_calls = []
+
+            def connect(self, username, token):
+                self.connect_calls.append((username, token))
+                return {"status": "connected", "username": username}
+
+        service = FakeIntegrationService()
+        self.bridge.register_integration_services({"hackerone": service})
+
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/integrations/connect",
+            {
+                "integration_id": "hackerone",
+                "username": " researcher-handle ",
+                "api_token": " do-not-return-this-token ",
+            },
+        )
+
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertTrue(payload["connected"])
+        self.assertNotIn("do-not-return-this-token", body.decode("utf-8"))
+        self.assertEqual(
+            service.connect_calls,
+            [("researcher-handle", "do-not-return-this-token")],
+        )
+
+    def test_hackerone_connect_accepts_legacy_token_identifier_field(self):
+        class FakeIntegrationService:
+            def __init__(self):
+                self.connect_calls = []
+
+            def connect(self, username, token):
+                self.connect_calls.append((username, token))
+                return {"status": "connected", "username": username}
+
+        service = FakeIntegrationService()
+        self.bridge.register_integration_services({"hackerone": service})
+
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/integrations/connect",
+            {
+                "integration_id": "hackerone",
+                "api_token_identifier": " legacy-researcher ",
+                "api_token": " token ",
+            },
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(service.connect_calls, [("legacy-researcher", "token")])
+
+    def test_integration_connect_rejects_invalid_bugcrowd_region(self):
+        class FakeIntegrationService:
+            def connect(self, *_args):
+                raise AssertionError("invalid input must not reach connector")
+
+        self.bridge.register_integration_services({"bugcrowd": FakeIntegrationService()})
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/integrations/connect",
+            {
+                "integration_id": "bugcrowd",
+                "region": "unknown",
+                "api_token": "token",
+            },
+        )
+        self.assertEqual(status, 400)
+
+    def test_program_scope_endpoint_keeps_asset_categories_separate(self):
+        class FakeIntegrationService:
+            def programs(self):
+                return [
+                    {
+                        "external_program_id": "ext-1",
+                        "name": "Example Program",
+                        "program_url": "https://example.test",
+                        "access_status": "available",
+                        "scope_status": "available",
+                        "last_synced_at": "2026-12-17T00:00:00+00:00",
+                        "content": {
+                            "in_scope_assets": ["api.example.test"],
+                            "out_of_scope_assets": ["admin.example.test"],
+                            "scope_exclusions": ["billing endpoints"],
+                            "unsupported_assets": ["mobile app"],
+                            "unknown_scope_assets": ["*.example.test"],
+                            "unclassified_assets": [],
+                            "data_provenance": {"source": "researcher API"},
+                        },
+                    }
+                ]
+
+        self.bridge.register_integration_services(
+            {"hackerone": FakeIntegrationService()}
+        )
+        status, _content_type, body = self.request(
+            "GET",
+            "/api/integrations/program-scope",
+        )
+        self.assertEqual(status, 200)
+        assets = json.loads(body)["assets"]
+        self.assertEqual(
+            [asset["scope_category"] for asset in assets],
+            [
+                "in_scope_assets",
+                "out_of_scope_assets",
+                "scope_exclusions",
+                "unsupported_assets",
+                "unknown_scope_assets",
+            ],
+        )
+        self.assertEqual(
+            [asset["asset_identifier"] for asset in assets],
+            [
+                "api.example.test",
+                "admin.example.test",
+                "billing endpoints",
+                "mobile app",
+                "*.example.test",
+            ],
+        )
+
+    def test_integration_action_does_not_return_connector_secrets(self):
+        class FakeIntegrationService:
+            def test_connection(self):
+                raise IntegrationOperationError(
+                    "authentication_failed",
+                    "secret credential detail",
+                )
+
+        self.bridge.register_integration_services({"hackerone": FakeIntegrationService()})
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/integrations/test",
+            {"integration_id": "hackerone"},
+        )
+        self.assertEqual(status, 502)
+        payload = json.loads(body)
+        self.assertEqual(payload["error"], "authentication_failed")
+        self.assertNotIn("secret", payload["message"])
+        self.assertNotIn("secret", body.decode("utf-8"))
 
     def test_cors_preflight_is_limited_to_local_app_origin(self):
         self.connection.request(
@@ -445,6 +735,320 @@ class LocalApiBridgeTests(unittest.TestCase):
         self.assertIn("scan_imports", imports_payload)
         self.assertIn("analysis_artifacts", imports_payload)
 
+
+    def test_synced_targets_are_revalidated_and_saved_without_scan_authorization(self):
+        repository = IntegrationRepository(self.db)
+        imported = ImportedProgram(
+            integration_id="hackerone",
+            external_program_id="fixture-1",
+            source_record_id="sync-fixture-1",
+            handle="fixture",
+            name="Fixture bounty",
+            program_url="https://fixture.test/program",
+            policy="Fixture policy",
+            in_scope_assets=[
+                "api.fixture.test",
+                {"asset_identifier": "app.fixture.test", "asset_type": "web"},
+            ],
+            out_of_scope_assets=["admin.fixture.test"],
+            last_synced_at=utc_now(),
+            data_provenance={"source_url": "https://fixture.test/program"},
+            access_status="available",
+            scope_status="available",
+        )
+        stored = repository.store_program(imported)
+        local_program_id = stored["local_program_id"]
+        status, _content_type, body = self.request("GET", "/api/targets")
+        self.assertEqual(status, 200)
+        candidates = json.loads(body)["candidates"]
+        self.assertEqual(len(candidates), 2)
+        self.assertTrue(all(item["selectable"] for item in candidates))
+        self.assertTrue(
+            all(item["scope_verification_status"] == "verified" for item in candidates)
+        )
+        self.assertTrue(
+            all(item["scan_authorization_status"] == "not_granted" for item in candidates)
+        )
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/targets/select",
+            {"target_ids": [item["id"] for item in candidates]},
+        )
+        self.assertEqual(status, 200)
+        result = json.loads(body)
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["added_count"], 2)
+        self.assertEqual(result["scan_authorization_status"], "not_granted")
+        saved = [
+            item
+            for item in self.db.assets()
+            if item["program_id"] == local_program_id
+        ]
+        self.assertEqual(
+            {item["value"] for item in saved},
+            {"api.fixture.test", "app.fixture.test"},
+        )
+        self.assertTrue(
+            all(
+                json.loads(item["notes"])["scan_authorization_status"]
+                == "not_granted"
+                for item in saved
+            )
+        )
+
+        updated = ImportedProgram(
+            integration_id="hackerone",
+            external_program_id="fixture-1",
+            source_record_id="sync-fixture-2",
+            handle="fixture",
+            name="Fixture bounty",
+            program_url="https://fixture.test/program",
+            policy="Fixture policy",
+            in_scope_assets=["api.fixture.test"],
+            out_of_scope_assets=["admin.fixture.test", "app.fixture.test"],
+            scope_exclusions=["api.fixture.test"],
+            last_synced_at=utc_now(),
+            data_provenance={"source_url": "https://fixture.test/program"},
+            access_status="available",
+            scope_status="available",
+        )
+        repository.store_program(updated)
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/targets/select",
+            {"target_ids": [candidates[1]["id"]]},
+        )
+        self.assertEqual(status, 400)
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/targets/select",
+            {"target_ids": [candidates[0]["id"]]},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(
+            len(
+                [
+                    item
+                    for item in self.db.assets()
+                    if item["program_id"] == local_program_id
+                ]
+            ),
+            2,
+        )
+
+    def test_stale_synced_scope_cannot_be_selected(self):
+        repository = IntegrationRepository(self.db)
+        imported = ImportedProgram(
+            integration_id="hackerone",
+            external_program_id="stale-fixture",
+            source_record_id="stale-sync-fixture",
+            handle="stale-fixture",
+            name="Stale fixture",
+            program_url="https://fixture.test/program",
+            policy="Fixture policy",
+            in_scope_assets=[
+                {"asset_identifier": "api.fixture.test", "asset_type": "rest_api"}
+            ],
+            last_synced_at=(
+                datetime.now(UTC) - timedelta(hours=24, seconds=1)
+            ).isoformat(),
+            data_provenance={"source_url": "https://fixture.test/program"},
+            access_status="available",
+            scope_status="available",
+        )
+        repository.store_program(imported)
+
+        status, _content_type, body = self.request("GET", "/api/targets")
+        self.assertEqual(status, 200)
+        candidate = json.loads(body)["candidates"][0]
+        self.assertEqual(candidate["scope_verification_status"], "stale")
+        self.assertEqual(candidate["review_recommendation"]["status"], "stale")
+        self.assertFalse(candidate["selectable"])
+
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/targets/select",
+            {"target_ids": [candidate["id"]]},
+        )
+        self.assertEqual(status, 400)
+
+    def create_approved_local_plan(self, tool="draft_local_report"):
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans",
+            {
+                "program_id": self.program_id,
+                "tool": tool,
+                "description": "Local fixture review",
+            },
+        )
+        self.assertEqual(status, 201, body.decode("utf-8"))
+        plan = json.loads(body)
+        self.assertFalse(plan["network_enabled"])
+        self.assertIsNone(plan["decision"])
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans/decision",
+            {"plan_id": plan["plan_id"], "decision": "approved"},
+        )
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        self.assertTrue(json.loads(body)["approved"])
+        return plan["plan_id"]
+
+    def force_schedule_due(self, schedule_id):
+        self.bridge.task_scheduler.stop()
+        with self.db.connect(write=True) as connection:
+            connection.execute(
+                "UPDATE task_schedules SET next_run_at=? WHERE id=?",
+                ("2000-01-01T00:00:00+00:00", schedule_id),
+            )
+
+    def test_local_task_plan_requires_approval_and_exposes_schedule_controls(self):
+        status, _content_type, body = self.request("GET", "/api/task-tools")
+        self.assertEqual(status, 200)
+        tools = json.loads(body)
+        self.assertEqual(
+            {item["tool"] for item in tools},
+            {
+                "analyze_saved_policy",
+                "analyze_policy_contradictions",
+                "draft_finding_chains",
+                "draft_local_report",
+            },
+        )
+        self.assertTrue(all(item["network_enabled"] is False for item in tools))
+
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/task-plans",
+            {"program_id": self.program_id, "tool": "check_security_headers"},
+        )
+        self.assertEqual(status, 403)
+
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans",
+            {
+                "program_id": self.program_id,
+                "tool": "draft_local_report",
+                "description": "Awaiting explicit review",
+            },
+        )
+        self.assertEqual(status, 201)
+        unapproved_plan = json.loads(body)
+        self.assertEqual(
+            unapproved_plan["scope_reference"],
+            "local SQLite program {}".format(self.program_id),
+        )
+        self.assertEqual(unapproved_plan["scope_assets"], ["in.example.test"])
+        self.assertEqual(unapproved_plan["steps"][0]["expected_requests"], 0)
+        self.assertFalse(unapproved_plan["steps"][0]["sends_data_externally"])
+        status, _content_type, _body = self.request(
+            "POST",
+            "/api/task-plans/schedule",
+            {"plan_id": unapproved_plan["plan_id"], "interval_seconds": 60},
+        )
+        self.assertEqual(status, 403)
+
+        plan_id = self.create_approved_local_plan()
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans/execute",
+            {"plan_id": plan_id},
+        )
+        self.assertEqual(status, 200, body.decode("utf-8"))
+        execution = json.loads(body)
+        self.assertEqual(execution["status"], "completed")
+        self.assertFalse(execution["network_enabled"])
+
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans/schedule",
+            {"plan_id": plan_id, "interval_seconds": 60},
+        )
+        self.assertEqual(status, 201, body.decode("utf-8"))
+        schedule = json.loads(body)
+        self.assertFalse(schedule["network_enabled"])
+        self.assertEqual(schedule["status"], "active")
+
+        status, _content_type, body = self.request(
+            "GET", f"/api/schedules?program_id={self.program_id}"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)[0]["id"], schedule["id"])
+
+        for action, expected in (("pause", "paused"), ("resume", "active")):
+            status, _content_type, body = self.request(
+                "POST", f"/api/schedules/{schedule['id']}/{action}", {}
+            )
+            self.assertEqual(status, 200, body.decode("utf-8"))
+            self.assertEqual(json.loads(body)["status"], expected)
+
+        status, _content_type, body = self.request(
+            "POST", "/api/scheduler/emergency-stop", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["emergency_stopped"])
+        self.assertEqual(self.bridge.task_scheduler.get(schedule["id"])["status"], "paused")
+
+        status, _content_type, _body = self.request(
+            "POST", f"/api/schedules/{schedule['id']}/resume", {}
+        )
+        self.assertEqual(status, 409)
+        status, _content_type, body = self.request(
+            "POST", "/api/scheduler/reset-emergency-stop", {}
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["emergency_stopped"])
+        self.assertEqual(self.bridge.task_scheduler.get(schedule["id"])["status"], "paused")
+
+    def test_scheduler_rechecks_policy_before_running_approved_plan(self):
+        from core.policy_engine import PolicyEngine
+
+        plan_id = self.create_approved_local_plan()
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans/schedule",
+            {"plan_id": plan_id, "interval_seconds": 60},
+        )
+        self.assertEqual(status, 201, body.decode("utf-8"))
+        schedule_id = json.loads(body)["id"]
+
+        PolicyEngine(self.db).update(
+            {"tool_overrides": {"draft_local_report": "forbidden"}},
+            actor="local-test",
+            reason="policy drift fixture",
+        )
+        self.force_schedule_due(schedule_id)
+        before = len(self.db.runs(limit=100))
+        result = self.bridge.task_scheduler.run_due_once()
+
+        self.assertEqual(result["status"], "awaiting_approval")
+        self.assertEqual(self.bridge.task_scheduler.get(schedule_id)["status"], "paused")
+        self.assertEqual(len(self.db.runs(limit=100)), before)
+
+    def test_scheduler_rechecks_exact_scope_before_running_approved_plan(self):
+        plan_id = self.create_approved_local_plan()
+        status, _content_type, body = self.request(
+            "POST",
+            "/api/task-plans/schedule",
+            {"plan_id": plan_id, "interval_seconds": 60},
+        )
+        self.assertEqual(status, 201, body.decode("utf-8"))
+        schedule_id = json.loads(body)["id"]
+        self.db.add_asset(
+            self.program_id,
+            "domain",
+            "newly-added.example.test",
+            "in_scope",
+        )
+
+        self.force_schedule_due(schedule_id)
+        result = self.bridge.task_scheduler.run_due_once()
+
+        self.assertEqual(result["status"], "awaiting_approval")
+        self.assertEqual(self.bridge.task_scheduler.get(schedule_id)["status"], "paused")
+        self.assertFalse(self.bridge.task_scheduler.status()["network_enabled"])
 
 if __name__ == "__main__":
     unittest.main()

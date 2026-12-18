@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{j as t}from"./queries-Dthz6KCw.js";import{t as n}from"./agents-landing-DZIMbq6n.js";var r=e(),i=()=>(0,r.jsx)(n,{initialAgentMode:t.agent});export{i as component};

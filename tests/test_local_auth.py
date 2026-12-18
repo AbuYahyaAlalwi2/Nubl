@@ -55,20 +55,5 @@ class LocalAuthStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             LocalAuthStore(new_db).create_owner("Owner", "owner@example.test", "short")
 
-    def test_local_desktop_session_does_not_require_a_password(self):
-        self.auth.create_owner(
-            "Local owner",
-            "owner@example.test",
-            "long-local-passphrase",
-        )
-
-        session = self.auth.create_local_session()
-
-        self.assertEqual(
-            self.auth.restore(session["token"]),
-            {"name": "Local owner", "email": "owner@example.test"},
-        )
-
-
 if __name__ == "__main__":
     unittest.main()

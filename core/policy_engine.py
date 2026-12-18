@@ -20,8 +20,18 @@ import json
 POLICY_KEY = "nubl.automation_policy.v1"
 
 #: أوضاع الأتمتة المدعومة.
-AUTOMATION_MODES = ("manual", "semi_auto", "auto_within_delegation")
+AUTOMATION_MODES = ("auto_within_delegation", "semi_auto", "manual")
 DEFAULT_MODE = "semi_auto"
+AUTO_APPROVAL_TECHNIQUE = "local_review"
+AUTO_APPROVAL_TOOLS = frozenset(
+    {
+        "list_saved_assets",
+        "analyze_saved_policy",
+        "analyze_policy_contradictions",
+        "draft_finding_chains",
+        "draft_local_report",
+    }
+)
 
 #: مستويات الخطر.
 RISK_LEVELS = ("low", "medium", "high", "critical")
@@ -62,7 +72,7 @@ class PolicyError(ValueError):
 
 
 def default_policy():
-    """السياسة الافتراضية: موافقة تلقائية على المسموح، وطلب موافقة للحسّاس."""
+    """السياسة الافتراضية: اعتماد كل خطة بشرياً ومراجعة الخطوات الحسّاسة."""
     return {
         "schema_version": 1,
         "automation_mode": DEFAULT_MODE,
@@ -175,6 +185,31 @@ class PolicyEngine:
         )
         return policy
 
+    def can_auto_approve_plan(self, plan):
+        """Only auto-approve offline, read-only local reviews with no requests."""
+        if self.load()["automation_mode"] != "auto_within_delegation":
+            return False
+        steps = getattr(plan, "steps", ())
+        if not steps:
+            return False
+        for step in steps:
+            expected_requests = getattr(step, "expected_requests", 0)
+            if (
+                getattr(step, "technique_class", "") != AUTO_APPROVAL_TECHNIQUE
+                or getattr(step, "tool", "") not in AUTO_APPROVAL_TOOLS
+                or isinstance(expected_requests, bool)
+                or not isinstance(expected_requests, int)
+                or expected_requests != 0
+                or getattr(getattr(step, "impact", None), "value", None)
+                != READ_ONLY
+                or bool(getattr(step, "sends_data_externally", False))
+            ):
+                return False
+            decision = self.evaluate_step(step)
+            if decision["forbidden"] or decision["requires_approval"]:
+                return False
+        return True
+
     def history(self, limit=50):
         """يعيد إدخالات التدقيق المتعلقة بالسياسة (الأحدث أولاً)."""
         entries = []
@@ -233,6 +268,8 @@ class PolicyEngine:
         risk = str(request.get("risk", "low") or "low")
         impact = str(request.get("impact", READ_ONLY) or READ_ONLY)
         external = bool(request.get("sends_data_externally", False))
+        technique_class = str(request.get("technique_class", "") or "")
+        expected_requests = request.get("expected_requests", 0)
         overrides = policy["tool_overrides"]
 
         # 1) المحظور دائماً: لا تنفيذ تلقائي ولا موافقة.
@@ -267,7 +304,53 @@ class PolicyEngine:
                 request=request,
             )
 
-        # 4) تجاوز الأداة الصريح.
+        # Active, unknown, and externally interacting techniques never auto-run.
+        if technique_class not in {"passive", AUTO_APPROVAL_TECHNIQUE}:
+            return _decision(
+                auto=False,
+                requires_approval=True,
+                reason="نوع التقنية يتطلب موافقة بشرية مستقلة.",
+                mode=mode,
+                request=request,
+            )
+
+        if mode == "auto_within_delegation" and (
+            technique_class != AUTO_APPROVAL_TECHNIQUE
+            or tool not in AUTO_APPROVAL_TOOLS
+            or isinstance(expected_requests, bool)
+            or not isinstance(expected_requests, int)
+            or expected_requests != 0
+        ):
+            return _decision(
+                auto=False,
+                requires_approval=True,
+                reason="الموافقة التلقائية تقتصر على المراجعات المحلية بلا شبكة.",
+                mode=mode,
+                request=request,
+            )
+
+        # Manual mode requires approval for every individual operation.
+        if mode == "manual":
+            return _decision(
+                auto=False,
+                requires_approval=True,
+                reason="وضع الإذن لكل عملية يتطلب موافقة بشرية.",
+                mode=mode,
+                request=request,
+            )
+
+        # 4) الموافقة القائمة على مستوى الخطر.
+        risk_key = RISK_APPROVAL_KEYS.get(risk)
+        if risk_key and policy["require_approval"].get(risk_key):
+            return _decision(
+                auto=False,
+                requires_approval=True,
+                reason="سياسة مستوى الخطر تتطلب موافقة.",
+                mode=mode,
+                request=request,
+            )
+
+        # 5) تجاوز الأداة الصريح.
         override = overrides.get(tool)
         if override == "approval":
             return _decision(
@@ -286,28 +369,7 @@ class PolicyEngine:
                 request=request,
             )
 
-        # 5) الموافقة القائمة على مستوى الخطر.
-        risk_key = RISK_APPROVAL_KEYS.get(risk)
-        if risk_key and policy["require_approval"].get(risk_key):
-            return _decision(
-                auto=False,
-                requires_approval=True,
-                reason="سياسة مستوى الخطر تتطلب موافقة.",
-                mode=mode,
-                request=request,
-            )
-
-        # 6) الوضع اليدوي: كل شيء بموافقة.
-        if mode == "manual":
-            return _decision(
-                auto=False,
-                requires_approval=True,
-                reason="وضع الأتمتة اليدوي يتطلب موافقة على كل عملية.",
-                mode=mode,
-                request=request,
-            )
-
-        # 7) الافتراضي في semi_auto / auto_within_delegation: تنفيذ تلقائي.
+        # 6) تنفيذ تلقائي فقط بعد اجتياز جميع قيود الموافقة.
         return _decision(
             auto=True,
             requires_approval=False,
@@ -327,6 +389,7 @@ class PolicyEngine:
                 "sends_data_externally": bool(
                     getattr(step, "sends_data_externally", False)
                 ),
+                "expected_requests": getattr(step, "expected_requests", 0),
                 "rollback": getattr(step, "rollback", ""),
             }
         )

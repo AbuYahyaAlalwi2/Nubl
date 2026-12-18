@@ -1,7 +1,7 @@
-"""اختبارات المرحلة الأولى — ترحيلات قاعدة البيانات (v13-v17).
+"""اختبارات سلامة ترحيلات قاعدة البيانات.
 
 يغطي:
-- سلامة الترحيل من v12 إلى v17
+- سلامة الترحيل من v12 إلى الإصدار الحالي
 - التوافق مع البيانات القديمة
 - سلوك append-only للجداول الجديدة
 - الأوزان الافتراضية لـ reason_weights
@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from storage import Database, SCHEMA_VERSION
+from storage import SCHEMA_VERSION, Database
 
 
 class MigrationIntegrityTests(unittest.TestCase):
@@ -36,13 +36,13 @@ class MigrationIntegrityTests(unittest.TestCase):
     # سلامة الإصدار
     # ------------------------------------------------------------------
 
-    def test_schema_version_is_17(self):
-        self.assertEqual(SCHEMA_VERSION, 17)
+    def test_schema_version_is_current(self):
+        self.assertEqual(SCHEMA_VERSION, 21)
 
-    def test_database_reaches_version_17(self):
+    def test_database_reaches_current_version(self):
         with self.db.connect() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-        self.assertEqual(version, 17)
+        self.assertEqual(version, SCHEMA_VERSION)
 
     def test_database_integrity_after_migration(self):
         result = self.db.verify_database()

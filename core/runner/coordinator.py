@@ -80,6 +80,7 @@ def step_view(plan, gate):
                 "technique_class": step.technique_class,
                 "risk": step.risk.value,
                 "impact": step.impact.value,
+                "expected_requests": step.expected_requests,
                 "sends_data_externally": step.sends_data_externally,
                 "requires_independent_approval": requires_independent_approval(step),
                 "rollback": step.rollback,
@@ -106,6 +107,11 @@ def plan_view(plan, gate):
         "scope_assets": list(plan.scope_assets),
         "decision": decision_row["decision"] if decision_row else None,
         "approved": gate.is_approved(plan),
+        "auto_approved": bool(
+            decision_row
+            and decision_row.get("approver") == "automation_policy"
+            and gate.is_approved(plan)
+        ),
         "approval_card": approval_card(plan),
         "steps": steps,
         "state_counts": _state_counts(steps),
@@ -138,8 +144,29 @@ class TaskCoordinator:
 
     # ------------------------------------------------------------- دورة الحياة
     def submit(self, plan):
-        """يسجّل الخطة كإصدار أول ويضع كل الخطوات في حالة انتظار الموافقة."""
+        """يسجّل الخطة، مع اعتماد تلقائي محصور بالمراجعة المحلية الآمنة."""
         submitted = self.gate.submit(plan)
+        if self.policy.can_auto_approve_plan(submitted):
+            self.gate.decide(
+                submitted,
+                "approved",
+                reason="اعتماد تلقائي لخطوات مراجعة محلية بلا شبكة.",
+                approver="automation_policy",
+            )
+            self.db.record_audit(
+                "task_plan_auto_approved",
+                "task_plan",
+                submitted.plan_id,
+                json.dumps(
+                    {
+                        "version": submitted.version,
+                        "fingerprint": submitted.fingerprint(),
+                        "technique": "local_review",
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+            )
         return plan_view(submitted, self.gate)
 
     def decide(self, plan, decision, *, reason=""):
@@ -165,15 +192,38 @@ class TaskCoordinator:
         return revised, plan_view(revised, self.gate)
 
     def approve_step(self, plan, step_id, *, reason=""):
-        """موافقة مستقلة على خطوة حسّاسة واحدة فقط بعد موافقة الخطة."""
+        return self.decide_step(plan, step_id, "approved", reason=reason)
+
+    def decide_step(self, plan, step_id, decision, *, reason=""):
+        """يسجّل موافقة أو رفضاً مستقلاً لعملية واحدة بعد اعتماد الخطة."""
+        if decision not in {"approved", "rejected"}:
+            raise PlanError("قرار العملية غير صالح.")
         self.gate.guard(plan)
-        self.gate.set_step_state(plan, step_id, StepState.APPROVED.value, reason)
+        if not any(step.id == step_id for step in plan.steps):
+            raise PlanError("العملية غير موجودة في الخطة.")
+        state = self.gate.step_states(plan).get(step_id, {}).get("state")
+        if state != StepState.AWAITING_APPROVAL.value:
+            raise PlanError("العملية ليست بانتظار الموافقة.")
+        approved = decision == "approved"
+        self.gate.set_step_state(
+            plan,
+            step_id,
+            StepState.APPROVED.value if approved else StepState.REJECTED.value,
+            "human_operation_approved: " + reason
+            if approved
+            else "human_operation_rejected: " + reason,
+        )
         self.db.record_audit(
-            "plan_step_approval",
+            "plan_step_approval" if approved else "plan_step_rejection",
             "task_plan",
             plan.plan_id,
             json.dumps(
-                {"step_id": step_id, "version": plan.version},
+                {
+                    "step_id": step_id,
+                    "version": plan.version,
+                    "decision": decision,
+                    "reason": reason,
+                },
                 ensure_ascii=False,
                 sort_keys=True,
             ),
@@ -199,8 +249,30 @@ class TaskCoordinator:
         """
         if plan is None or not getattr(plan, "plan_id", ""):
             raise PlanError("يلزم وجود خطة مسجّلة للتنفيذ.")
+        decision_row = self.db.plan_decision(plan.plan_id, plan.version)
+        if (
+            decision_row
+            and decision_row.get("approver") == "automation_policy"
+            and not self.policy.can_auto_approve_plan(plan)
+        ):
+            self.gate.decide(
+                plan,
+                "edit_requested",
+                reason="تغيّرت السياسة؛ يلزم اعتماد بشري جديد.",
+                approver="automation_policy",
+            )
+            raise ApprovalRefused(
+                "automatic_approval_no_longer_valid",
+                plan.plan_id,
+                plan.version,
+            )
         # بوابة التنفيذ: ترفض الخطة غير المعتمدة أو الموسّعة النطاق.
-        self.gate.guard(plan)
+        try:
+            self.gate.guard(plan)
+        except ApprovalRefused as error:
+            if error.reason != "external_scope_changed":
+                raise
+            return self._stop_for_external_scope(run_id, plan, [])
 
         execute_step = executor or self._default_executor
         arguments = step_arguments or {}
@@ -208,9 +280,24 @@ class TaskCoordinator:
         states = self.gate.step_states(plan)
 
         for step in plan.steps:
-            current = (states.get(step.id) or {}).get("state")
+            step_state = states.get(step.id) or {}
+            current = step_state.get("state")
+            if current == StepState.REJECTED.value:
+                return {
+                    "status": "cancelled",
+                    "reason": "operation_rejected",
+                    "blocked_step": step.id,
+                    "results": results,
+                    "view": plan_view(plan, self.gate),
+                }
             if current in TERMINAL_STATES:
                 continue
+            try:
+                self.gate.guard(plan)
+            except ApprovalRefused as error:
+                if error.reason != "external_scope_changed":
+                    raise
+                return self._stop_for_external_scope(run_id, plan, results)
             if self._stopped():
                 self.gate.set_step_state(
                     plan, step.id, StepState.STOPPED.value, "إيقاف طارئ."
@@ -236,8 +323,11 @@ class TaskCoordinator:
                     "results": results,
                     "view": plan_view(plan, self.gate),
                 }
-            if decision["requires_approval"] and current != (
-                StepState.APPROVED.value
+            has_explicit_approval = str(step_state.get("note", "")).startswith(
+                "human_operation_approved:"
+            )
+            if decision["requires_approval"] and (
+                current != StepState.APPROVED.value or not has_explicit_approval
             ):
                 self.gate.set_step_state(
                     plan,
@@ -286,6 +376,31 @@ class TaskCoordinator:
 
         return {
             "status": "completed",
+            "results": results,
+            "view": plan_view(plan, self.gate),
+        }
+
+    def _stop_for_external_scope(self, run_id, plan, results):
+        states = self.gate.step_states(plan)
+        for step in plan.steps:
+            current = (states.get(step.id) or {}).get("state")
+            if current in TERMINAL_STATES:
+                continue
+            self.gate.set_step_state(
+                plan,
+                step.id,
+                StepState.STOPPED.value,
+                "External scope/access changed; re-review authorization.",
+            )
+        if run_id is not None:
+            self.db.update_run(
+                run_id,
+                "cancelled",
+                "External scope/access changed; tasks stopped for review.",
+            )
+        return {
+            "status": "cancelled",
+            "reason": "external_scope_changed",
             "results": results,
             "view": plan_view(plan, self.gate),
         }

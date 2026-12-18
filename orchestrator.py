@@ -21,6 +21,11 @@ class ScopeGuard:
     def validate_asset(self, program_id, asset, db):
         if not isinstance(asset, str) or not asset.strip():
             return ScopeDecision(False, "الأصل مطلوب.")
+        if db.integration_scope_blocked(program_id, asset):
+            return ScopeDecision(
+                False,
+                "أوقف التنفيذ لأن مصدر النطاق الخارجي تغيّر أو أصبح غير متاح؛ راجع التفويض يدوياً.",
+            )
         for row in db.assets():
             if (
                 row["program_id"] == program_id

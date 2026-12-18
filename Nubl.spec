@@ -8,7 +8,8 @@ a = Analysis(
     datas=[
         ('assets/nubl-icon.png', 'assets'),
         ('assets/nubl-icon.ico', 'assets'),
-        ('assets/openasm-ui', 'assets/openasm-ui'),
+        ('assets/openasm-ui-release', 'assets/openasm-ui'),
+        ('ui_web', 'assets/ui_web'),
     ],
     hiddenimports=[],
     hookspath=[],

@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-runtime-DRRqQ-cy.js";import{h as t}from"./useRouter-Dx6Djsjy.js";import{Bo as n}from"./queries-Dthz6KCw.js";import{t as r}from"./loader-circle-CxruNl_O.js";var i=e();function a({className:e,...a}){let o=t();return(0,i.jsx)(r,{role:`status`,"aria-label":o(`components.spinner.loading`),className:n(`size-4 animate-spin`,e),...a})}export{a as t};

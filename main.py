@@ -14,6 +14,7 @@ from PySide6.QtCore import (
     QObject,
     QRunnable,
     QSettings,
+    QStandardPaths,
     Qt,
     QThreadPool,
     QTranslator,
@@ -42,9 +43,11 @@ from PySide6.QtWidgets import (
 )
 from open_asm_console import OpenAsmConsolePage
 
+from core.integrations.factory import create_integration_services
 from core.local_api_bridge import LocalApiBridge
 from core.emergency_stop import EmergencyStop
 from core.sandbox_guard import SandboxStatus, ensure_sandboxed
+from core.single_instance import acquire_single_instance_lock
 from storage import Database
 from workspace import (
     ActiveSafePage,
@@ -70,6 +73,7 @@ PROVIDERS = {
     "DeepSeek": "https://api.deepseek.com/models",
     "Gemini": "https://generativelanguage.googleapis.com/v1beta/models",
     "OpenAI": "https://api.openai.com/v1/models",
+    "OpenRouter": "https://openrouter.ai/api/v1/models",
     "Ollama": "http://localhost:11434/api/tags",
 }
 TASKS = (
@@ -147,12 +151,13 @@ def connection_request(provider, api_key):
         "api.deepseek.com",
         "generativelanguage.googleapis.com",
         "api.openai.com",
+        "openrouter.ai",
     }:
         raise ValueError("نقطة نهاية مزود AI غير معتمدة.")
     headers = {"Accept": "application/json"}
     if provider == "Claude":
         headers.update({"x-api-key": api_key, "anthropic-version": "2023-06-01"})
-    elif provider in ("OpenAI", "DeepSeek"):
+    elif provider in ("OpenAI", "DeepSeek", "OpenRouter"):
         headers["Authorization"] = "Bearer " + api_key
     elif provider == "Gemini":
         headers["x-goog-api-key"] = api_key
@@ -811,18 +816,35 @@ class NublWindow(QMainWindow):
 class NublOpenAsmWindow(QMainWindow):
     """Primary desktop shell for the customized OpenASM console."""
 
-    def __init__(self, local_api_bridge):
+    def __init__(self, local_api_bridge, database):
         super().__init__()
         self.local_api_bridge = local_api_bridge
         self.setWindowTitle("نُبل | منصة أبحاث المكافآت")
         self.setWindowIcon(QIcon(str(resource_path("assets/nubl-icon.ico"))))
         self.resize(1280, 820)
-        page = OpenAsmConsolePage(
+        shell = QWidget(self)
+        layout = QVBoxLayout(shell)
+        self.pages = QStackedWidget(shell)
+        self.integration_services = create_integration_services(database)
+        local_api_bridge.register_integration_services(
+            self.integration_services
+        )
+        self.openasm_page = OpenAsmConsolePage(
             OPEN_ASM_CONSOLE_URL + "/",
             api_url=local_api_bridge.url,
             api_token=local_api_bridge.browser_token,
         )
-        self.setCentralWidget(page)
+        self.pages.addWidget(self.openasm_page)
+        layout.addWidget(self.pages, 1)
+        self.setCentralWidget(shell)
+
+    def open_targets(self):
+        self.pages.setCurrentWidget(self.openasm_page)
+        self.openasm_page.view.setUrl(QUrl(OPEN_ASM_CONSOLE_URL + "/targets"))
+
+    def open_integrations(self):
+        self.pages.setCurrentWidget(self.openasm_page)
+        self.openasm_page.view.setUrl(QUrl(OPEN_ASM_CONSOLE_URL + "/integrations"))
 
     def closeEvent(self, event):
         if self.local_api_bridge is not None:
@@ -860,6 +882,35 @@ def main():
     app.setWindowIcon(QIcon(str(resource_path("assets/nubl-icon.ico"))))
     app.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
     _install_qt_translations(app)
+    local_app_data = os.getenv("LOCALAPPDATA")
+    lock_directory = (
+        Path(local_app_data)
+        if local_app_data
+        else Path(
+            QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.AppLocalDataLocation
+            )
+        )
+    ) / "Nubl"
+    try:
+        lock_directory.mkdir(parents=True, exist_ok=True)
+        single_instance_lock = acquire_single_instance_lock(
+            lock_directory / "nubl.lock"
+        )
+        if single_instance_lock is None:
+            QMessageBox.information(
+                None,
+                "نُبل يعمل بالفعل",
+                "يوجد تطبيق نُبل مفتوح بالفعل. استخدم النافذة المفتوحة.",
+            )
+            return 0
+    except OSError as error:
+        QMessageBox.critical(
+            None,
+            "تعذّر بدء نُبل",
+            "تعذر التحقق من تشغيل نسخة أخرى:\n{}".format(error),
+        )
+        return 1
     if not open_asm_console_available():
         QMessageBox.critical(
             None,
@@ -882,7 +933,8 @@ def main():
         local_api_bridge = LocalApiBridge(
             database,
             open_asm_ui_root=resource_path("assets/openasm-ui"),
-            port=47322,
+            nubl_ui_root=resource_path("assets/ui_web"),
+            port=0,
         )
     except OSError as error:
         QMessageBox.critical(
@@ -892,8 +944,17 @@ def main():
         )
         return 1
     # نافذة واحدة: واجهة OpenASM المعدلة، وصفحات Nubl ضمن قائمتها.
-    window = NublOpenAsmWindow(local_api_bridge)
-    window.showMaximized()
+    try:
+        window = NublOpenAsmWindow(local_api_bridge, database)
+        window.showMaximized()
+    except Exception as error:  # noqa: BLE001 - واجهة PyInstaller بلا console
+        local_api_bridge.stop()
+        QMessageBox.critical(
+            None,
+            "تعذر فتح واجهة OpenASM",
+            "تعذر تهيئة واجهة OpenASM المضمنة:\n{}".format(error),
+        )
+        return 1
     return app.exec()
 
 

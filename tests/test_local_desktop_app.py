@@ -57,6 +57,36 @@ class LocalDesktopAppBridgeTests(unittest.TestCase):
         self.assertIn("javascript", content_type)
         self.assertEqual(asset, b"window.ready=true;")
 
+    def test_openasm_static_ui_receives_local_bridge_without_injected_cards(self):
+        openasm = self.root / "openasm"
+        openasm.mkdir()
+        nubl_ui = self.root / "nubl-ui"
+        nubl_ui.mkdir()
+        (nubl_ui / "openasm-nubl.js").write_text(
+            "window.__NUBL_OPENASM_CARDS_LOADED__ = true;",
+            encoding="utf-8",
+        )
+        (openasm / "index.html").write_text(
+            "<!doctype html><html><head></head><body><main id='root'></main></body></html>",
+            encoding="utf-8",
+        )
+        self.bridge.open_asm_ui_root = openasm
+        self.bridge.nubl_ui_root = nubl_ui
+        status, content_type, page = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", content_type)
+        self.assertIn(b"__NUBL_LOCAL_API__", page)
+        self.assertNotIn(b"nubl-openasm-integrations", page)
+        self.assertNotIn(b"data-scope-action", page)
+        self.assertNotIn(b"nubl-embedded-panel", page)
+        self.assertNotIn(b"nubl-menu-group", page)
+        self.assertNotIn(b"<iframe", page)
+
+        status, content_type, script = self.request("GET", "/nubl/openasm-nubl.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", content_type)
+        self.assertIn(b"__NUBL_OPENASM_CARDS_LOADED__", script)
+
     def test_local_owner_setup_login_restore_and_logout_use_only_local_api(self):
         status, _content_type, data = self.request("GET", "/api/auth/status")
         self.assertEqual(status, 200)

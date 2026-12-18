@@ -22,7 +22,7 @@ SolidCompression=yes
 WizardStyle=modern
 
 [Files]
-Source: "dist\Nubl.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\Nubl-desktop\Nubl.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Nubl"; Filename: "{app}\{#MyAppExeName}"

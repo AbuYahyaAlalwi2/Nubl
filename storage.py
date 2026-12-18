@@ -19,7 +19,7 @@ from PySide6.QtCore import QStandardPaths
 
 ALLOWED_EVIDENCE_SUFFIXES = {".png", ".jpg", ".jpeg", ".txt", ".pdf"}
 MAX_EVIDENCE_BYTES = 50 * 1024 * 1024
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 21
 GENESIS_HASH = "0" * 64
 MAX_SCAN_IMPORT_RECORDS = 5_000
 MAX_SCAN_IMPORT_BYTES = 10 * 1024 * 1024
@@ -875,6 +875,265 @@ class Database:
                 )
                 connection.execute("PRAGMA user_version = 18")
             version = 18
+        # -----------------------------------------------------------------
+        # v19 — read-only external integrations and immutable scope snapshots.
+        # -----------------------------------------------------------------
+        if version < 19:
+            with self.connect(write=True) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS integration_connections (
+                        integration_id TEXT PRIMARY KEY,
+                        category TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'disconnected'
+                            CHECK(status IN ('connected','disconnected','error')),
+                        username TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        last_test_at TEXT,
+                        last_sync_at TEXT,
+                        sync_settings_json TEXT NOT NULL DEFAULT '{}',
+                        last_error_code TEXT NOT NULL DEFAULT '',
+                        last_error TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE TABLE IF NOT EXISTS integration_errors (
+                        id INTEGER PRIMARY KEY,
+                        integration_id TEXT NOT NULL,
+                        error_code TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_integration_errors_recent
+                        ON integration_errors(integration_id, created_at DESC);
+                    CREATE TABLE IF NOT EXISTS integration_programs (
+                        id INTEGER PRIMARY KEY,
+                        integration_id TEXT NOT NULL,
+                        external_program_id TEXT NOT NULL,
+                        source_record_id TEXT NOT NULL,
+                        handle TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        program_url TEXT NOT NULL,
+                        policy TEXT NOT NULL DEFAULT '',
+                        scope_type TEXT NOT NULL DEFAULT 'unknown',
+                        restrictions_json TEXT NOT NULL DEFAULT '[]',
+                        reward_json TEXT NOT NULL DEFAULT '{}',
+                        local_program_id INTEGER REFERENCES programs(id),
+                        latest_version INTEGER NOT NULL DEFAULT 0,
+                        access_status TEXT NOT NULL DEFAULT 'available'
+                            CHECK(access_status IN ('available','unavailable')),
+                        scope_status TEXT NOT NULL DEFAULT 'unknown'
+                            CHECK(scope_status IN ('available','unavailable','unknown')),
+                        last_synced_at TEXT,
+                        source_provenance_json TEXT NOT NULL DEFAULT '{}',
+                        UNIQUE(integration_id, external_program_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_integration_programs_local
+                        ON integration_programs(local_program_id);
+                    CREATE TABLE IF NOT EXISTS integration_program_versions (
+                        id INTEGER PRIMARY KEY,
+                        integration_program_id INTEGER NOT NULL
+                            REFERENCES integration_programs(id),
+                        version INTEGER NOT NULL,
+                        snapshot_hash TEXT NOT NULL,
+                        content_json TEXT NOT NULL,
+                        source_record_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        UNIQUE(integration_program_id, version)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_integration_program_versions_hash
+                        ON integration_program_versions(integration_program_id, snapshot_hash);
+                    CREATE TRIGGER IF NOT EXISTS integration_program_versions_no_update
+                    BEFORE UPDATE ON integration_program_versions
+                    BEGIN
+                        SELECT RAISE(ABORT, 'integration_program_versions is append-only');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS integration_program_versions_no_delete
+                    BEFORE DELETE ON integration_program_versions
+                    BEGIN
+                        SELECT RAISE(ABORT, 'integration_program_versions is append-only');
+                    END;
+                    CREATE TABLE IF NOT EXISTS integration_scope_reviews (
+                        id INTEGER PRIMARY KEY,
+                        integration_program_id INTEGER NOT NULL
+                            REFERENCES integration_programs(id),
+                        old_version INTEGER NOT NULL DEFAULT 0,
+                        new_version INTEGER NOT NULL DEFAULT 0,
+                        reason TEXT NOT NULL,
+                        changes_json TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending'
+                            CHECK(status IN ('pending','reviewed')),
+                        created_at TEXT NOT NULL,
+                        reviewed_at TEXT,
+                        review_note TEXT NOT NULL DEFAULT '',
+                        UNIQUE(integration_program_id, old_version, new_version, reason)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_integration_scope_reviews_pending
+                        ON integration_scope_reviews(status, created_at DESC);
+                    CREATE TABLE IF NOT EXISTS integration_scope_blocks (
+                        id INTEGER PRIMARY KEY,
+                        integration_program_id INTEGER NOT NULL
+                            REFERENCES integration_programs(id),
+                        asset_identifier TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        source_version INTEGER NOT NULL DEFAULT 0,
+                        active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+                        created_at TEXT NOT NULL,
+                        UNIQUE(integration_program_id, asset_identifier)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_integration_scope_blocks_active
+                        ON integration_scope_blocks(integration_program_id, active);
+                    """
+                )
+                connection.execute("PRAGMA user_version = 19")
+            version = 19
+        # -----------------------------------------------------------------
+        # v20 — versioned opportunity profiles and source-backed assessments.
+        # -----------------------------------------------------------------
+        if version < 20:
+            with self.connect(write=True) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS opportunity_profiles (
+                        profile_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        active_version INTEGER NOT NULL,
+                        is_active INTEGER NOT NULL DEFAULT 0 CHECK(is_active IN (0,1)),
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_opportunity_active_profile
+                        ON opportunity_profiles(is_active) WHERE is_active=1;
+                    CREATE TABLE IF NOT EXISTS opportunity_profile_versions (
+                        profile_id TEXT NOT NULL
+                            REFERENCES opportunity_profiles(profile_id),
+                        version INTEGER NOT NULL,
+                        config_json TEXT NOT NULL,
+                        config_sha256 TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        created_by TEXT NOT NULL DEFAULT 'user',
+                        PRIMARY KEY(profile_id, version)
+                    );
+                    CREATE TRIGGER IF NOT EXISTS opportunity_profile_versions_no_update
+                    BEFORE UPDATE ON opportunity_profile_versions
+                    BEGIN
+                        SELECT RAISE(ABORT, 'opportunity_profile_versions is append-only');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS opportunity_profile_versions_no_delete
+                    BEFORE DELETE ON opportunity_profile_versions
+                    BEGIN
+                        SELECT RAISE(ABORT, 'opportunity_profile_versions is append-only');
+                    END;
+                    CREATE TABLE IF NOT EXISTS opportunity_candidates (
+                        id INTEGER PRIMARY KEY,
+                        integration_id TEXT NOT NULL,
+                        external_program_id TEXT NOT NULL,
+                        source_record_id TEXT NOT NULL,
+                        handle TEXT NOT NULL DEFAULT '',
+                        name TEXT NOT NULL,
+                        program_url TEXT NOT NULL DEFAULT '',
+                        access_status TEXT NOT NULL DEFAULT 'unknown'
+                            CHECK(access_status IN ('available','unavailable','unknown')),
+                        summary_json TEXT NOT NULL DEFAULT '{}',
+                        provenance_json TEXT NOT NULL DEFAULT '{}',
+                        snapshot_sha256 TEXT NOT NULL,
+                        first_seen_at TEXT NOT NULL,
+                        last_seen_at TEXT NOT NULL,
+                        UNIQUE(integration_id, external_program_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_opportunity_candidates_name
+                        ON opportunity_candidates(name COLLATE NOCASE);
+                    CREATE TABLE IF NOT EXISTS opportunity_assessments (
+                        id INTEGER PRIMARY KEY,
+                        candidate_id INTEGER NOT NULL
+                            REFERENCES opportunity_candidates(id),
+                        profile_id TEXT NOT NULL,
+                        profile_version INTEGER NOT NULL,
+                        candidate_sha256 TEXT NOT NULL,
+                        assessment_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        FOREIGN KEY(profile_id, profile_version)
+                            REFERENCES opportunity_profile_versions(profile_id, version),
+                        UNIQUE(candidate_id, profile_id, profile_version, candidate_sha256)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_opportunity_assessments_latest
+                        ON opportunity_assessments(candidate_id, created_at DESC);
+                    CREATE TRIGGER IF NOT EXISTS opportunity_assessments_no_update
+                    BEFORE UPDATE ON opportunity_assessments
+                    BEGIN
+                        SELECT RAISE(ABORT, 'opportunity_assessments is append-only');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS opportunity_assessments_no_delete
+                    BEFORE DELETE ON opportunity_assessments
+                    BEGIN
+                        SELECT RAISE(ABORT, 'opportunity_assessments is append-only');
+                    END;
+                    """
+                )
+                connection.execute("PRAGMA user_version = 20")
+            version = 20
+        # -----------------------------------------------------------------
+        # v21 — persistent approved-task schedules and emergency-stop state.
+        # -----------------------------------------------------------------
+        if version < 21:
+            with self.connect(write=True) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS task_schedules (
+                        id INTEGER PRIMARY KEY,
+                        plan_id TEXT NOT NULL,
+                        plan_version INTEGER NOT NULL CHECK(plan_version > 0),
+                        plan_fingerprint TEXT NOT NULL,
+                        program_id TEXT NOT NULL,
+                        interval_seconds INTEGER NOT NULL
+                            CHECK(interval_seconds BETWEEN 1 AND 604800),
+                        next_run_at TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'active'
+                            CHECK(status IN ('active','running','paused','cancelled')),
+                        retry_count INTEGER NOT NULL DEFAULT 0 CHECK(retry_count >= 0),
+                        max_retries INTEGER NOT NULL DEFAULT 3
+                            CHECK(max_retries BETWEEN 0 AND 10),
+                        last_run_id INTEGER REFERENCES runs(id),
+                        last_status TEXT NOT NULL DEFAULT '',
+                        last_error TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_task_schedules_due
+                        ON task_schedules(status, next_run_at, id);
+                    CREATE INDEX IF NOT EXISTS idx_task_schedules_program
+                        ON task_schedules(program_id, id DESC);
+                    CREATE TABLE IF NOT EXISTS task_schedule_events (
+                        id INTEGER PRIMARY KEY,
+                        schedule_id INTEGER NOT NULL REFERENCES task_schedules(id),
+                        event TEXT NOT NULL,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_task_schedule_events_schedule
+                        ON task_schedule_events(schedule_id, id DESC);
+                    CREATE TRIGGER IF NOT EXISTS task_schedule_events_no_update
+                    BEFORE UPDATE ON task_schedule_events
+                    BEGIN
+                        SELECT RAISE(ABORT, 'task_schedule_events is append-only');
+                    END;
+                    CREATE TRIGGER IF NOT EXISTS task_schedule_events_no_delete
+                    BEFORE DELETE ON task_schedule_events
+                    BEGIN
+                        SELECT RAISE(ABORT, 'task_schedule_events is append-only');
+                    END;
+                    CREATE TABLE IF NOT EXISTS task_scheduler_control (
+                        id INTEGER PRIMARY KEY CHECK(id = 1),
+                        emergency_stopped INTEGER NOT NULL DEFAULT 0
+                            CHECK(emergency_stopped IN (0,1)),
+                        updated_at TEXT NOT NULL
+                    );
+                    INSERT OR IGNORE INTO task_scheduler_control
+                        (id, emergency_stopped, updated_at)
+                        VALUES (1, 0, '');
+                    """
+                )
+                connection.execute("PRAGMA user_version = 21")
+            version = 21
         audit_result = self.verify_audit_chain()
         if not audit_result["ok"]:
             raise RuntimeError("فشل فحص سجل التدقيق: {}".format(audit_result["message"]))
@@ -1800,6 +2059,11 @@ class Database:
                 "SELECT assets.*, programs.name AS program_name FROM assets "
                 "JOIN programs ON programs.id = assets.program_id ORDER BY assets.id DESC",
             )
+
+    def integration_scope_blocked(self, program_id, asset=None):
+        from core.integrations.repository import IntegrationRepository
+
+        return IntegrationRepository(self).scope_blocked(program_id, asset)
 
     def add_evidence(self, program_id, kind, source_path, notes=""):
         source = Path(source_path)

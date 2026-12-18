@@ -25,7 +25,7 @@ class AIGateway:
     MAX_MESSAGES = 40
 
     def __init__(self, provider, model, api_key="", timeout=30):
-        provider_names = {"Claude", "DeepSeek", "Gemini", "OpenAI", "Ollama"}
+        provider_names = {"Claude", "DeepSeek", "Gemini", "OpenAI", "OpenRouter", "Ollama"}
         if provider not in provider_names:
             raise ValueError("مزود AI غير مدعوم.")
         if not model:
@@ -43,6 +43,7 @@ class AIGateway:
             "Claude": {"api.anthropic.com"},
             "DeepSeek": {"api.deepseek.com"},
             "OpenAI": {"api.openai.com"},
+            "OpenRouter": {"openrouter.ai"},
             "Gemini": {"generativelanguage.googleapis.com"},
             "Ollama": {"127.0.0.1"},
         }
@@ -108,6 +109,8 @@ class AIGateway:
     def _openai_compatible(self, messages, tools):
         if self.provider == "DeepSeek":
             url = "https://api.deepseek.com/chat/completions"
+        elif self.provider == "OpenRouter":
+            url = "https://openrouter.ai/api/v1/chat/completions"
         else:
             url = "https://api.openai.com/v1/chat/completions"
         payload = {

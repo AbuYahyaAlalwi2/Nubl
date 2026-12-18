@@ -2,7 +2,7 @@ import json
 from dataclasses import dataclass, field
 
 
-PROVIDERS = ("Claude", "DeepSeek", "Gemini", "OpenAI", "Ollama")
+PROVIDERS = ("Claude", "DeepSeek", "Gemini", "OpenAI", "OpenRouter", "Ollama")
 TASK_TYPES = (
     "policy_analysis",
     "evidence_summary",
@@ -33,11 +33,11 @@ class ModelRouter:
     LOCAL_FIRST_LENGTH = 8000
 
     TASK_PREFERENCES = {
-        "policy_analysis": ("Ollama", "Claude", "DeepSeek", "OpenAI", "Gemini"),
-        "evidence_summary": ("Ollama", "Claude", "DeepSeek", "OpenAI", "Gemini"),
-        "hypothesis_suggestions": ("DeepSeek", "Claude", "OpenAI", "Gemini", "Ollama"),
-        "report_drafts": ("Claude", "DeepSeek", "OpenAI", "Gemini", "Ollama"),
-        "general_chat": ("Ollama", "Claude", "DeepSeek", "OpenAI", "Gemini"),
+        "policy_analysis": ("Ollama", "Claude", "DeepSeek", "OpenRouter", "OpenAI", "Gemini"),
+        "evidence_summary": ("Ollama", "Claude", "DeepSeek", "OpenRouter", "OpenAI", "Gemini"),
+        "hypothesis_suggestions": ("DeepSeek", "Claude", "OpenRouter", "OpenAI", "Gemini", "Ollama"),
+        "report_drafts": ("Claude", "DeepSeek", "OpenRouter", "OpenAI", "Gemini", "Ollama"),
+        "general_chat": ("Ollama", "Claude", "OpenRouter", "DeepSeek", "OpenAI", "Gemini"),
     }
 
     @staticmethod

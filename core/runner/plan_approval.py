@@ -359,6 +359,9 @@ class PlanApprovalGate:
         return row["fingerprint"] == plan.fingerprint()
 
     def assert_asset_allowed(self, plan, asset):
+        integration_check = getattr(self.db, "integration_scope_blocked", None)
+        if integration_check and integration_check(plan.program_id, asset):
+            raise ApprovalRefused("external_scope_changed", plan.plan_id, plan.version)
         if not plan.scope_assets:
             return
         if not any(asset_matches(pattern, asset) for pattern in plan.scope_assets):
@@ -366,10 +369,19 @@ class PlanApprovalGate:
 
     def guard(self, plan, *, asset=None):
         """بوابة تنفيذ: ترفض بلا موافقة صالحة، وترفض توسيع النطاق."""
-        if plan.requires_human_approval and not self.is_approved(plan):
+        if not self.is_approved(plan):
             raise ApprovalRefused("not_approved", plan.plan_id, plan.version)
         if asset is not None:
             self.assert_asset_allowed(plan, asset)
+        else:
+            integration_check = getattr(self.db, "integration_scope_blocked", None)
+            if integration_check and any(
+                integration_check(plan.program_id, planned_asset)
+                for planned_asset in plan.scope_assets
+            ):
+                raise ApprovalRefused(
+                    "external_scope_changed", plan.plan_id, plan.version
+                )
 
     def set_step_state(self, plan, step_id, state, note=""):
         try:
@@ -381,9 +393,9 @@ class PlanApprovalGate:
     def step_states(self, plan):
         return self.db.plan_step_states(plan.plan_id, plan.version)
 
-    def restore(self, plan_id):
-        """يستعيد الخطة وإصدارها وقرارها وحالات خطواتها من قاعدة البيانات."""
-        stored = self.db.task_plan(plan_id)
+    def restore(self, plan_id, version=None):
+        """يستعيد الخطة وإصدارها وقراراتها وحالات خطواتها من قاعدة البيانات."""
+        stored = self.db.task_plan(plan_id, version=version)
         if stored is None:
             return None
         content = json.loads(stored["content_json"])
@@ -410,6 +422,8 @@ class PlanApprovalGate:
             raise PlanError("معرّف البرنامج مطلوب.")
         if not str(plan.scope_reference).strip():
             raise PlanError("مرجع النطاق مطلوب.")
+        if plan.requires_human_approval is not True:
+            raise PlanError("لا يمكن للخطة تعطيل بوابة الموافقة.")
         if not plan.steps:
             raise PlanError("الخطة يجب أن تتضمن خطوة واحدة على الأقل.")
         seen = set()

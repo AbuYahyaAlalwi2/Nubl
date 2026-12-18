@@ -26,6 +26,75 @@ _MUTATING_PHRASES = (
     "رق النتيجة المحجورة",
     "رقي النتيجة المحجورة",
 )
+LOCAL_TASK_TOOLS = frozenset(
+    {
+        "analyze_saved_policy",
+        "analyze_policy_contradictions",
+        "draft_finding_chains",
+        "draft_local_report",
+    }
+)
+
+
+def _integration_asset_identifier(record):
+    if isinstance(record, str):
+        return record.strip()
+    if isinstance(record, dict):
+        for key in ("asset_identifier", "identifier", "asset", "url", "target"):
+            value = record.get(key)
+            if value:
+                return str(value).strip()
+    return ""
+
+
+def _target_candidate_id(integration_id, external_program_id, identifier):
+    return json.dumps(
+        [integration_id, external_program_id, identifier],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _scope_asset_conflicts(content, identifier):
+    from core.integrations.scope import scope_targets_overlap
+
+    for category in (
+        "out_of_scope_assets",
+        "scope_exclusions",
+        "unsupported_assets",
+        "unknown_scope_assets",
+        "unclassified_assets",
+    ):
+        records = content.get(category) or []
+        if not isinstance(records, list):
+            continue
+        if any(
+            record_identifier
+            and scope_targets_overlap(record_identifier, identifier)
+            for record_identifier in (
+                _integration_asset_identifier(record) for record in records
+            )
+        ):
+            return True
+    return False
+
+
+class _CombinedStopEvent:
+    """Read-only event view that stops work for timeout, cancellation, or emergency."""
+
+    def __init__(self, *events):
+        self.events = tuple(event for event in events if event is not None)
+
+    def is_set(self):
+        return any(event.is_set() for event in self.events)
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + max(0, timeout)
+        while not self.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05 if deadline is None else min(0.05, max(0, deadline - time.monotonic())))
+        return True
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -37,7 +106,15 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 class LocalApiBridge:
     """Authenticated loopback-only API for local Nubl data and analysis."""
 
-    def __init__(self, db: Any, open_asm_ui_root=None, port: int = 0):
+    def __init__(
+        self,
+        db: Any,
+        open_asm_ui_root=None,
+        nubl_ui_root=None,
+        port: int = 0,
+        emergency_control=None,
+        task_executor=None,
+    ):
         self.db = db
         self.auth = LocalAuthStore(db)
         self.open_asm_ui_root = (
@@ -45,10 +122,19 @@ class LocalApiBridge:
             if open_asm_ui_root is not None
             else None
         )
+        self.nubl_ui_root = (
+            Path(nubl_ui_root).resolve() if nubl_ui_root is not None else None
+        )
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.RLock()
         self._requests: deque[float] = deque()
         self._approvals: dict[str, dict[str, Any]] = {}
+        self._integration_services: dict[str, Any] = {}
+        if emergency_control is None:
+            from core.emergency_stop import EmergencyStop
+
+            emergency_control = EmergencyStop(db)
+        self.emergency_control = emergency_control
         self._server = _BoundedThreadingHTTPServer(
             ("127.0.0.1", port),
             self._make_handler(),
@@ -61,6 +147,17 @@ class LocalApiBridge:
         )
         self._thread.start()
         self.url = f"http://127.0.0.1:{self._server.server_port}/"
+        from core.runner.task_scheduler import TaskScheduler
+
+        self.task_scheduler = TaskScheduler(
+            db,
+            task_executor or self._execute_scheduled_plan,
+            emergency_control=self.emergency_control,
+        )
+
+    def register_integration_services(self, services: dict[str, Any]) -> None:
+        with self._lock:
+            self._integration_services = dict(services)
 
     @property
     def port(self) -> int:
@@ -75,10 +172,267 @@ class LocalApiBridge:
         return frozenset({self.url.rstrip("/"), OPEN_ASM_CONSOLE_ORIGIN})
 
     def stop(self) -> None:
+        scheduler = getattr(self, "task_scheduler", None)
+        if scheduler is not None:
+            scheduler.stop()
         if self._thread.is_alive():
             self._server.shutdown()
             self._server.server_close()
             self._thread.join(timeout=3)
+
+    def _local_task_tools(self):
+        from tool_registry import ToolRegistry
+
+        registry = ToolRegistry()
+        labels = {
+            "analyze_saved_policy": "مراجعة السياسة المحفوظة محلياً",
+            "analyze_policy_contradictions": "تحليل تناقضات السياسة محلياً",
+            "draft_finding_chains": "صياغة سلاسل النتائج محلياً",
+            "draft_local_report": "إنشاء مسودة تقرير محلية",
+        }
+        return [
+            {
+                "tool": name,
+                "label": labels[name],
+                "description": registry.get(name).description,
+                "permission_level": "passive",
+                "network_enabled": False,
+            }
+            for name in sorted(LOCAL_TASK_TOOLS)
+        ]
+
+    def _local_plan_arguments(self, plan, registry):
+        arguments_by_step = {}
+        try:
+            program_id = int(plan.program_id)
+        except (TypeError, ValueError) as error:
+            raise PermissionError("معرّف البرنامج في الخطة غير صالح.") from error
+        if program_id < 1:
+            raise PermissionError("معرّف البرنامج في الخطة غير صالح.")
+        for step in plan.steps:
+            definition = registry.get(step.tool)
+            if (
+                step.tool not in LOCAL_TASK_TOOLS
+                or definition is None
+                or definition.permission_level != "passive"
+            ):
+                raise PermissionError("لا يمكن تشغيل هذه الخطة آلياً عبر المسار المحلي.")
+            if (
+                step.impact.value != "read_only"
+                or step.sends_data_externally
+                or step.expected_requests != 0
+            ):
+                raise PermissionError("الجدولة متاحة لمراجعات SQLite المحلية فقط.")
+            required = definition.input_schema.get("required", [])
+            if any(key != "program_id" for key in required):
+                raise PermissionError("تحتاج الأداة مدخلات لا يدعمها المسار المحلي المجدول.")
+            arguments = {"program_id": program_id} if "program_id" in required else {}
+            registry.validate_input(step.tool, arguments)
+            arguments_by_step[step.id] = arguments
+        return arguments_by_step
+
+    def _assert_plan_scope_current(self, plan):
+        try:
+            program_id = int(plan.program_id)
+        except (TypeError, ValueError) as error:
+            raise PermissionError("معرّف البرنامج غير صالح.") from error
+        current = {
+            str(item["value"])
+            for item in self.db.assets()
+            if item["program_id"] == program_id and item["status"] == "in_scope"
+        }
+        planned = {str(item) for item in plan.scope_assets}
+        if current != planned:
+            raise PermissionError("تغيّر النطاق منذ اعتماد الخطة؛ أعد مراجعتها واعتمادها.")
+
+    def _create_local_task_plan(self, payload):
+        from core.runner.coordinator import TaskCoordinator
+        from core.runner.plan_approval import (
+            ImpactKind,
+            PlanStep,
+            RiskLevel,
+            TaskPlan,
+        )
+        from tool_registry import ToolRegistry
+
+        allowed = {"program_id", "tool", "description"}
+        if set(payload) - allowed:
+            raise ValueError("يحتوي طلب الخطة حقولاً غير مسموحة.")
+        program_id = payload.get("program_id")
+        if isinstance(program_id, bool) or not isinstance(program_id, int) or program_id < 1:
+            raise ValueError("معرّف البرنامج مطلوب.")
+        tool = payload.get("tool")
+        if not isinstance(tool, str) or tool not in LOCAL_TASK_TOOLS:
+            raise PermissionError("الأداة المطلوبة ليست ضمن مراجعات SQLite المحلية المسموحة.")
+        description = payload.get("description", "")
+        if not isinstance(description, str) or len(description) > 300:
+            raise ValueError("وصف الخطة غير صالح.")
+        programs = [item for item in self.db.programs() if item["id"] == program_id]
+        if not programs:
+            raise KeyError("program_not_found")
+        registry = ToolRegistry()
+        registry.bind_database(self.db)
+        if registry.get(tool) is None or registry.get(tool).permission_level != "passive":
+            raise PermissionError("الأداة ليست سلبية.")
+        scope_assets = tuple(
+            sorted(
+                {
+                    str(item["value"])
+                    for item in self.db.assets()
+                    if item["program_id"] == program_id and item["status"] == "in_scope"
+                }
+            )
+        )
+        labels = {item["tool"]: item["label"] for item in self._local_task_tools()}
+        plan = TaskPlan(
+            program_id=str(program_id),
+            scope_reference="local SQLite program {}".format(program_id),
+            description=description.strip() or labels[tool],
+            steps=(
+                PlanStep(
+                    id="local-review-1",
+                    title=labels[tool],
+                    tool=tool,
+                    technique_class="local_review",
+                    risk=RiskLevel.LOW,
+                    impact=ImpactKind.READ_ONLY,
+                    expected_requests=0,
+                    sends_data_externally=False,
+                ),
+            ),
+            scope_assets=scope_assets,
+        )
+        view = TaskCoordinator(self.db).submit(plan)
+        self.db.record_audit(
+            "local_task_plan_submitted",
+            "task_plan",
+            view["plan_id"],
+            json.dumps(
+                {"program_id": program_id, "tool": tool, "fingerprint": view["fingerprint"]},
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        )
+        view["network_enabled"] = False
+        return view
+
+    def _execute_scheduled_plan(self, schedule, cancel_event):
+        try:
+            return self._execute_task_plan(
+                schedule["plan_id"],
+                schedule=schedule,
+                cancel_event=cancel_event,
+            )
+        except (KeyError, PermissionError, ValueError, RuntimeError) as error:
+            return {"status": "awaiting_approval", "error": str(error)}
+
+    def _execute_task_plan(self, plan_id, *, schedule=None, cancel_event=None):
+        from core.policy_engine import PolicyEngine
+        from core.runner.coordinator import TaskCoordinator
+        from core.runner.plan_approval import ApprovalRefused
+        from orchestrator import Orchestrator
+        from tool_registry import ToolRegistry
+
+        if self.emergency_control.is_stopped():
+            raise RuntimeError("الإيقاف الطارئ مُفعّل.")
+        coordinator = TaskCoordinator(self.db)
+        version = schedule["plan_version"] if schedule is not None else None
+        restored = coordinator.gate.restore(plan_id, version=version)
+        if restored is None:
+            raise KeyError("plan_not_found")
+        plan = restored["plan"]
+        latest = self.db.task_plan(plan_id)
+        if latest is None or latest["version"] != plan.version:
+            raise PermissionError("تغير إصدار الخطة؛ أنشئ جدولاً جديداً بعد اعتماد الإصدار الجديد.")
+        if schedule is not None and (
+            schedule["plan_fingerprint"] != plan.fingerprint()
+            or str(schedule["program_id"]) != str(plan.program_id)
+        ):
+            raise PermissionError("تغيرت بصمة الخطة أو البرنامج المرتبط بالجدول.")
+        if not coordinator.gate.is_approved(plan):
+            raise PermissionError("يلزم اعتماد الخطة قبل التشغيل أو الجدولة.")
+        self._assert_plan_scope_current(plan)
+        registry = ToolRegistry()
+        registry.bind_database(self.db)
+        step_arguments = self._local_plan_arguments(plan, registry)
+        policy = PolicyEngine(self.db)
+        limits = policy.current()["limits"]
+        if schedule is not None and schedule["max_retries"] > limits["max_retries"]:
+            raise PermissionError("انخفض حد إعادة المحاولة في السياسة؛ راجع الجدول قبل تشغيله.")
+        if any(policy.evaluate_step(step)["forbidden"] for step in plan.steps):
+            raise PermissionError("حظرت السياسة الحالية أداة في الخطة؛ أعد مراجعتها.")
+        if plan.expected_requests_total() > limits["max_requests_per_task"]:
+            raise PermissionError("تجاوزت الخطة حد الطلبات في السياسة الحالية.")
+        coordinator = TaskCoordinator(self.db, policy=policy)
+        timeout_event = threading.Event()
+        cancel_event = cancel_event or threading.Event()
+        combined_stop = _CombinedStopEvent(
+            self.emergency_control.stop_event,
+            cancel_event,
+            timeout_event,
+        )
+        orchestrator = Orchestrator(self.db, registry, stop_event=combined_stop)
+        coordinator.orchestrator = orchestrator
+        coordinator.registry = registry
+        run_payload = {
+            "plan_id": plan.plan_id,
+            "plan_version": plan.version,
+            "fingerprint": plan.fingerprint(),
+            "description": plan.description,
+            "steps": [step.as_dict() for step in plan.steps],
+            "schedule_id": schedule["id"] if schedule is not None else None,
+            "network_enabled": False,
+        }
+        run_id = self.db.create_run(None, "approved_local_task", run_payload)
+        self.db.update_run(run_id, "running")
+        timer = threading.Timer(limits["max_seconds_per_task"], timeout_event.set)
+        timer.daemon = True
+        timer.start()
+        try:
+            result = coordinator.execute(
+                run_id,
+                plan,
+                step_arguments=step_arguments,
+            )
+            if timeout_event.is_set():
+                result = {"status": "failed", "error": "انتهت مهلة المهمة المحددة في السياسة."}
+            status = result.get("status", "failed")
+            if status == "completed":
+                self.db.update_run(run_id, "completed")
+            elif status == "awaiting_approval":
+                self.db.update_run(run_id, "awaiting_approval", result.get("reason", ""))
+            elif status == "cancelled" or combined_stop.is_set():
+                status = "cancelled"
+                self.db.update_run(run_id, "cancelled", result.get("error", "إيقاف المهمة."))
+            else:
+                status = "failed"
+                self.db.update_run(run_id, "failed", result.get("error", "تعذر تنفيذ الخطة."))
+            self.db.record_audit(
+                "local_task_execution_finished",
+                "task_plan",
+                plan.plan_id,
+                json.dumps(
+                    {"run_id": run_id, "plan_version": plan.version, "status": status},
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+            )
+            return {**result, "status": status, "run_id": run_id, "network_enabled": False}
+        except ApprovalRefused as error:
+            self.db.update_run(run_id, "awaiting_approval", str(error))
+            return {"status": "awaiting_approval", "error": str(error), "run_id": run_id, "network_enabled": False}
+        except Exception as error:
+            status = "cancelled" if combined_stop.is_set() else "failed"
+            self.db.update_run(run_id, status, str(error))
+            self.db.record_audit(
+                "local_task_execution_finished",
+                "task_plan",
+                plan.plan_id,
+                json.dumps({"run_id": run_id, "status": status, "error": str(error)}, ensure_ascii=False, sort_keys=True),
+            )
+            return {"status": status, "error": str(error), "run_id": run_id, "network_enabled": False}
+        finally:
+            timer.cancel()
 
     def _make_handler(self):
         bridge = self
@@ -313,6 +667,9 @@ class LocalApiBridge:
 
             def _serve_open_asm_static(self, relative_path: str):
                 root = bridge.open_asm_ui_root
+                if relative_path == "nubl" or relative_path.startswith("nubl/"):
+                    root = bridge.nubl_ui_root
+                    relative_path = relative_path.removeprefix("nubl").lstrip("/")
                 if root is None or "\\" in relative_path:
                     self._send_json(404, {"error": "not_found"})
                     return
@@ -402,8 +759,98 @@ class LocalApiBridge:
 })();
 </script>
 """
+                    nubl_panel_script = """
+<script>
+(() => {
+  const names = {
+    hackerone: ['HackerOne', 'H1', 'برامج واسعة مع سياسات مفصلة'],
+    bugcrowd: ['Bugcrowd', 'BC', 'برامج عالمية ونطاقات منظمة'],
+    yeswehack: ['YesWeHack', 'YW', 'برامج أوروبية وعالمية'],
+    intigriti: ['Intigriti', 'IN', 'برامج تتطلب قراءة دقيقة للسياسة'],
+  };
+  const state = { mounted: false, assets: {} };
+  const token = () => document.querySelector('meta[name="nubl-api-token"]')?.content || '';
+  const api = async (path, options = {}) => {
+    const headers = { Authorization: `Bearer ${token()}`, ...(options.headers || {}) };
+    if (options.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const response = await fetch(path, { ...options, headers, credentials: 'omit' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.message || body.error || `فشل الطلب (${response.status})`);
+    return body;
+  };
+  const escape = (value) => String(value ?? '').replace(/[&<>'"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
+  const notify = (message, error = false) => {
+    let node = document.getElementById('nubl-openasm-notice');
+    if (!node) { node = document.createElement('div'); node.id = 'nubl-openasm-notice'; document.body.appendChild(node); }
+    node.textContent = message; node.dataset.error = error ? 'true' : 'false';
+    clearTimeout(node._timer); node._timer = setTimeout(() => node.remove(), 6000);
+  };
+  const styles = () => {
+    if (document.getElementById('nubl-openasm-card-style')) return;
+    const style = document.createElement('style'); style.id = 'nubl-openasm-card-style';
+    style.textContent = `
+      #nubl-openasm-integrations { margin-top: 1.5rem; }
+      #nubl-openasm-integrations .nubl-card-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(280px,1fr)); gap:1rem; }
+      #nubl-openasm-integrations .nubl-card { background:var(--card, #fff); color:var(--card-foreground, inherit); border:1px solid var(--border,#e5e7eb); border-radius:var(--radius,.75rem); box-shadow:0 1px 2px #0000000d; padding:1rem; }
+      #nubl-openasm-integrations .nubl-card-head { display:flex; align-items:flex-start; gap:.75rem; }
+      #nubl-openasm-integrations .nubl-logo { display:grid; place-items:center; width:2.5rem; height:2.5rem; border-radius:.65rem; background:var(--muted,#f1f5f9); font-weight:700; }
+      #nubl-openasm-integrations .nubl-card h3 { margin:0; font-size:1rem; }
+      #nubl-openasm-integrations .nubl-card p { margin:.25rem 0 0; color:var(--muted-foreground,#64748b); font-size:.78rem; }
+      #nubl-openasm-integrations .nubl-status { margin-left:auto; font-size:.72rem; white-space:nowrap; }
+      #nubl-openasm-integrations .nubl-status[data-state=connected] { color:#16a34a; } #nubl-openasm-integrations .nubl-status[data-state=error] { color:#dc2626; }
+      #nubl-openasm-integrations .nubl-metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:.5rem; margin:1rem 0; }
+      #nubl-openasm-integrations .nubl-metric { border:1px solid var(--border,#e5e7eb); border-radius:.5rem; padding:.5rem; text-align:center; font-size:.72rem; }
+      #nubl-openasm-integrations .nubl-metric strong { display:block; font-size:1rem; }
+      #nubl-openasm-integrations .nubl-actions { display:flex; flex-wrap:wrap; gap:.45rem; }
+      #nubl-openasm-integrations button { border:1px solid var(--border,#e5e7eb); background:var(--background,#fff); color:inherit; border-radius:.45rem; padding:.42rem .65rem; cursor:pointer; font:inherit; font-size:.75rem; }
+      #nubl-openasm-integrations button[data-primary=true] { background:var(--primary,#2563eb); color:var(--primary-foreground,#fff); border-color:var(--primary,#2563eb); }
+      #nubl-openasm-integrations .nubl-details { margin-top:.75rem; border-top:1px solid var(--border,#e5e7eb); padding-top:.75rem; font-size:.78rem; }
+      #nubl-openasm-notice { position:fixed; inset:auto 1rem 1rem auto; z-index:2147483647; max-width:26rem; padding:.7rem .9rem; border:1px solid var(--border,#e5e7eb); border-radius:.6rem; background:var(--card,#fff); color:var(--card-foreground,inherit); box-shadow:0 8px 30px #0002; }
+      #nubl-openasm-notice[data-error=true] { border-color:#ef4444; }
+    `; document.head.appendChild(style);
+  };
+  const mount = async () => {
+    if (location.pathname !== '/integrations' && !location.pathname.startsWith('/integrations/')) return;
+    if (state.mounted) return;
+    const host = document.querySelector('main, [role="main"], [data-slot="sidebar-inset"]');
+    if (!host) return;
+    state.mounted = true; styles();
+    const section = document.createElement('section'); section.id = 'nubl-openasm-integrations';
+    section.setAttribute('aria-label', 'برامج المكافآت في OpenASM');
+    section.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem"><div><h2 style="margin:0;font-size:1.25rem">برامج المكافآت</h2><p style="margin:.3rem 0;color:var(--muted-foreground,#64748b);font-size:.82rem">بطاقات نُبل داخل تكاملات OpenASM — مرتبطة بالحالة والنطاق والأهداف.</p></div><button data-refresh="true">تحديث</button></div><div class="nubl-card-grid" data-cards><div class="nubl-card">جارٍ تحميل حالة التكاملات…</div></div>';
+    host.appendChild(section);
+    section.querySelector('[data-refresh]').addEventListener('click', () => load());
+    await load();
+  };
+  const renderAssets = (card, id, assets) => {
+    const details = card.querySelector('[data-details]'); details.hidden = false;
+    details.innerHTML = '<strong>الأصول داخل النطاق</strong>' + (assets.length ? '<ul style="margin:.45rem 0;padding-inline-start:1.2rem">' + assets.slice(0,30).map((a, i) => `<li><label><input type="checkbox" data-asset-index="${i}"> ${escape(a.asset_identifier || a.value || '')}</label></li>`).join('') + '</ul><button data-add-assets="true">إضافة الأصول المحددة إلى الأهداف</button>' : '<p>لم تُرجع المنصة أصولاً داخل النطاق.</p>');
+    details.querySelector('[data-add-assets]')?.addEventListener('click', async () => {
+      const selected = [...details.querySelectorAll('input[data-asset-index]:checked')].map((input) => assets[Number(input.dataset.assetIndex)]).filter(Boolean);
+      if (!selected.length) return notify('حدد أصلاً واحداً على الأقل قبل الإضافة.', true);
+      try { for (const asset of selected) { await api('/api/assets', { method:'POST', body:JSON.stringify({ program_id: asset.program_id || asset.local_program_id, kind: asset.asset_type || 'unknown', value: asset.asset_identifier, status:'in_scope', source_url: asset.source_url || '' }) }); } notify(`تمت إضافة ${selected.length} هدف/أصل إلى قاعدة البيانات.`); } catch (error) { notify(error.message, true); }
+    });
+  };
+  const makeCard = (item) => {
+    const id = item.integration_id; const meta = names[id] || [id, '??', 'مصدر برامج مكافآت']; const connected = item.status === 'connected';
+    const card = document.createElement('article'); card.className = 'nubl-card'; card.dataset.integrationId = id;
+    const stateName = connected ? 'connected' : (item.status === 'error' ? 'error' : 'disconnected');
+    card.innerHTML = `<div class="nubl-card-head"><span class="nubl-logo">${meta[1]}</span><div><h3>${escape(meta[0])}</h3><p>${escape(meta[2])}</p></div><span class="nubl-status" data-state="${stateName}">${connected ? 'مرتبط' : item.status === 'error' ? 'خطأ' : 'غير مرتبط'}</span></div><div class="nubl-metrics"><div class="nubl-metric"><strong data-programs>—</strong>برامج</div><div class="nubl-metric"><strong data-scope>—</strong>نطاق</div><div class="nubl-metric"><strong data-targets>—</strong>أهداف</div></div><div class="nubl-actions"><button data-connect="true" data-primary="${!connected}">${connected ? 'اختبار الاتصال' : 'ربط الحساب'}</button><button data-discover="true" ${connected ? '' : 'disabled'}>استكشاف/تحديث</button><button data-scope-action="true" ${connected ? '' : 'disabled'}>عرض النطاقات</button></div><div class="nubl-details" data-details hidden></div>`;
+    card.querySelector('[data-connect]').addEventListener('click', async () => { try { if (connected) { await api('/api/integrations/test',{method:'POST',body:JSON.stringify({integration_id:id})}); notify(`تم اختبار اتصال ${meta[0]} بنجاح.`); } else { const tokenValue = prompt(`أدخل رمز API الخاص بـ ${meta[0]} (لا يُعرض بعد الحفظ):`); if (!tokenValue) return; const extra = id === 'hackerone' ? {username:prompt('اسم مستخدم HackerOne') || ''} : id === 'bugcrowd' ? {region:prompt('منطقة Bugcrowd: us أو eu','us') || 'us'} : {}; await api('/api/integrations/connect',{method:'POST',body:JSON.stringify({integration_id:id,api_token:tokenValue,...extra})}); notify(`تم ربط ${meta[0]}.`); } await load(); } catch(error) { notify(error.message,true); } });
+    card.querySelector('[data-discover]').addEventListener('click', async () => { try { const result = await api('/api/opportunities/discover',{method:'POST',body:JSON.stringify({integration_id:id,query:'',mode:'smart'})}); notify(`اكتمل الاستكشاف: ${result.matched_count || (result.results || []).length} نتيجة.`); await load(); } catch(error) { notify(error.message,true); } });
+    card.querySelector('[data-scope-action]').addEventListener('click', async () => { try { const result = await api('/api/integrations/program-scope'); const assets = (result.assets || []).filter((asset) => asset.integration_id === id && asset.scope_category === 'in_scope'); state.assets[id] = assets; card.querySelector('[data-scope]').textContent = assets.length; renderAssets(card,id,assets); } catch(error) { notify(error.message,true); } });
+    return card;
+  };
+  const load = async () => { const section = document.getElementById('nubl-openasm-integrations'); if (!section) return; const grid = section.querySelector('[data-cards]'); try { const data = await api('/api/integrations/status'); const overview = await api('/api/opportunities').catch(() => ({results:[]})); const counts = {}; for (const result of (overview.results || [])) { const id = result.candidate?.integration_id || result.integration_id; if (id) counts[id] = (counts[id] || 0) + 1; } grid.replaceChildren(...(data.integrations || []).map((item) => { const card = makeCard(item); card.querySelector('[data-programs]').textContent = counts[item.integration_id] || 0; return card; })); } catch(error) { grid.innerHTML = `<div class="nubl-card" style="border-color:#ef4444">تعذر تحميل بطاقات التكاملات: ${escape(error.message)}</div>`; } };
+  const observer = new MutationObserver(() => { if (location.pathname === '/integrations') mount(); });
+  observer.observe(document.documentElement, { childList:true, subtree:true });
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once:true}); else mount();
+  window.addEventListener('popstate', () => { state.mounted = false; document.getElementById('nubl-openasm-integrations')?.remove(); mount(); });
+})();
+</script>
+"""
                     closing_head = content.lower().find("</head>")
-                    injected = token_meta + desktop_config + integration_script
+                    injected = token_meta + desktop_config
                     if closing_head >= 0:
                         content = (
                             content[:closing_head]
@@ -446,6 +893,184 @@ class LocalApiBridge:
                     return
                 if path.startswith("/api/i18n/"):
                     self._serve_local_dictionary(path.rsplit("/", 1)[-1])
+                    return
+                if path == "/api/integrations/status":
+                    from core.integrations.models import BUG_BOUNTY_INTEGRATION_IDS
+                    from core.integrations.repository import IntegrationRepository
+
+                    self._send_json(
+                        200,
+                        {
+                            "integrations": IntegrationRepository(
+                                bridge.db
+                            ).connection_summaries(BUG_BOUNTY_INTEGRATION_IDS)
+                        },
+                    )
+                    return
+                if path == "/api/integrations/program-scope":
+                    with bridge._lock:
+                        services = dict(bridge._integration_services)
+                    from core.integrations.repository import IntegrationRepository
+                    from core.opportunities.constitution import (
+                        classify_asset_type,
+                        scope_sync_is_fresh,
+                    )
+
+                    repository = IntegrationRepository(bridge.db)
+                    scope_fields = (
+                        "in_scope_assets",
+                        "out_of_scope_assets",
+                        "scope_exclusions",
+                        "unsupported_assets",
+                        "unknown_scope_assets",
+                        "unclassified_assets",
+                    )
+                    assets = []
+                    for integration_id, service in services.items():
+                        for program in service.programs():
+                            content = program.get("content") or {}
+                            for category in scope_fields:
+                                records = content.get(category) or []
+                                if not isinstance(records, list):
+                                    continue
+                                for index, record in enumerate(records):
+                                    identifier = _integration_asset_identifier(record)
+                                    if not identifier:
+                                        continue
+                                    local_program_id = program.get("local_program_id")
+                                    blocked = (
+                                        (
+                                            repository.scope_blocked(
+                                                local_program_id, identifier
+                                            )
+                                            or _scope_asset_conflicts(
+                                                content, identifier
+                                            )
+                                        )
+                                        if category == "in_scope_assets"
+                                        and local_program_id
+                                        else False
+                                    )
+                                    policy = content.get("policy") or program.get("policy")
+                                    policy_url = content.get("policy_url") or (
+                                        policy.get("source_url", "")
+                                        if isinstance(policy, dict)
+                                        else ""
+                                    )
+                                    verified = (
+                                        category == "in_scope_assets"
+                                        and local_program_id is not None
+                                        and program.get("access_status") == "available"
+                                        and program.get("scope_status") == "available"
+                                        and bool(policy or policy_url)
+                                        and not blocked
+                                    )
+                                    last_synced_at = program.get("last_synced_at", "")
+                                    fresh = scope_sync_is_fresh(last_synced_at)
+                                    raw_asset_type = (
+                                        record.get("asset_type", "")
+                                        if isinstance(record, dict)
+                                        else ""
+                                    )
+                                    if not isinstance(raw_asset_type, str):
+                                        raw_asset_type = ""
+                                    classified_asset_type, _type_source = (
+                                        classify_asset_type(raw_asset_type, identifier)
+                                    )
+                                    assets.append(
+                                        {
+                                            "id": (
+                                                f"{integration_id}:"
+                                                f"{program.get('external_program_id')}:"
+                                                f"{category}:{index}"
+                                            ),
+                                            "asset_identifier": identifier,
+                                            "asset_type": raw_asset_type,
+                                            "classified_asset_type": classified_asset_type,
+                                            "scope_category": category,
+                                            "integration_id": integration_id,
+                                            "program_name": program.get("name", ""),
+                                            "external_program_id": program.get(
+                                                "external_program_id", ""
+                                            ),
+                                            "program_url": program.get(
+                                                "program_url", ""
+                                            ),
+                                            "access_status": program.get(
+                                                "access_status", "unknown"
+                                            ),
+                                            "scope_status": program.get(
+                                                "scope_status", "unknown"
+                                            ),
+                                            "last_synced_at": last_synced_at,
+                                            "scope_freshness_status": (
+                                                "fresh" if fresh else "stale"
+                                            ),
+                                            "data_provenance": content.get(
+                                                "data_provenance", {}
+                                            ),
+                                            "local_program_id": local_program_id,
+                                            "candidate_id": (
+                                                _target_candidate_id(
+                                                    integration_id,
+                                                    program.get(
+                                                        "external_program_id", ""
+                                                    ),
+                                                    identifier,
+                                                )
+                                                if category == "in_scope_assets"
+                                                else ""
+                                            ),
+                                            "policy_url": policy_url,
+                                            "policy_version": content.get(
+                                                "version", program.get("latest_version", "")
+                                            ),
+                                            "scope_verification_status": (
+                                                "blocked"
+                                                if blocked
+                                                else "verified"
+                                                if verified and fresh
+                                                else "stale"
+                                                if verified
+                                                else "unverified"
+                                            ),
+                                            "scan_authorization_status": "not_granted",
+                                        }
+                                    )
+                    self._send_json(200, {"assets": assets})
+                    return
+                if path == "/api/targets":
+                    scope = self._target_scope()
+                    self._send_json(200, scope)
+                    return
+                if path == "/api/opportunities":
+                    integration_id = (query.get("integration_id") or [None])[0]
+                    profile_id = (query.get("profile_id") or [None])[0]
+                    if profile_id is not None and len(profile_id) > 64:
+                        self._send_json(400, {"error": "invalid_profile_id"})
+                        return
+                    self._send_json(
+                        200,
+                        self._opportunity_service().overview(
+                            integration_id,
+                            profile_id,
+                        ),
+                    )
+                    return
+                if path == "/api/opportunity-profiles":
+                    self._send_json(200, self._opportunity_service().profiles())
+                    return
+                if path == "/api/opportunity-profiles/versions":
+                    from core.opportunities.repository import OpportunityRepository
+
+                    profile_id = (query.get("profile_id") or [""])[0]
+                    if not profile_id or len(profile_id) > 64:
+                        self._send_json(400, {"error": "invalid_profile_id"})
+                        return
+                    versions = OpportunityRepository(bridge.db).profile_versions(
+                        profile_id
+                    )
+                    self._send_json(200, {"versions": versions})
                     return
                 if path == "/api/status":
                     self._send_json(
@@ -549,6 +1174,9 @@ class LocalApiBridge:
                     "/api/tasks",
                     "/api/approvals",
                     "/api/task-plans",
+                    "/api/schedules",
+                    "/api/task-tools",
+                    "/api/scheduler/status",
                 }:
                     if path == "/api/tasks":
                         rows = []
@@ -570,6 +1198,12 @@ class LocalApiBridge:
                                 "created_at": item["created_at"],
                             })
                         self._send_json(200, rows)
+                        return
+                    if path == "/api/task-tools":
+                        self._send_json(200, bridge._local_task_tools())
+                        return
+                    if path == "/api/scheduler/status":
+                        self._send_json(200, bridge.task_scheduler.status())
                         return
                     program_id = self._query_program_id(query)
                     self._program(program_id)
@@ -606,6 +1240,12 @@ class LocalApiBridge:
                             if view is not None:
                                 plans.append(view)
                         self._send_json(200, plans)
+                        return
+                    if path == "/api/schedules":
+                        self._send_json(
+                            200,
+                            bridge.task_scheduler.list(program_id=program_id),
+                        )
                         return
                     if path == "/api/scope":
                         result = [
@@ -768,10 +1408,6 @@ class LocalApiBridge:
                 self._send_json(200, {"lang": language, "dictionaries": dictionaries})
 
             def _handle_api_post(self, path: str, payload: dict[str, Any]):
-                if path == "/api/auth/local-session":
-                    result = bridge.auth.create_local_session()
-                    self._send_json(200, result)
-                    return
                 if path == "/api/auth/setup":
                     result = bridge.auth.create_owner(
                         payload.get("name"),
@@ -801,23 +1437,311 @@ class LocalApiBridge:
                 if path == "/api/scope":
                     self._post_asset(payload)
                     return
+                if path == "/api/targets/select":
+                    self._post_target_selection(payload)
+                    return
                 if path == "/api/findings":
                     self._post_finding(payload)
                     return
                 if path == "/api/chat":
                     self._post_chat(payload)
                     return
+                if path == "/api/task-plans":
+                    self._post_task_plan(payload)
+                    return
                 if path == "/api/task-plans/decision":
                     self._post_plan_decision(payload)
                     return
+                if path == "/api/task-plans/step-decision":
+                    self._post_plan_step_decision(payload)
+                    return
+                if path == "/api/task-plans/execute":
+                    self._post_plan_execute(payload)
+                    return
+                if path == "/api/task-plans/schedule":
+                    self._post_plan_schedule(payload)
+                    return
+                if path == "/api/scheduler/emergency-stop":
+                    self._send_json(200, bridge.task_scheduler.stop_all_for_emergency())
+                    return
+                if path == "/api/scheduler/reset-emergency-stop":
+                    self._send_json(200, bridge.task_scheduler.reset_emergency_stop())
+                    return
+                if path.startswith("/api/schedules/"):
+                    self._post_schedule_action(path, payload)
+                    return
                 if path == "/api/policy":
                     self._post_policy(payload)
+                    return
+                if path == "/api/integrations/test":
+                    self._post_integration_action(payload, "test")
+                    return
+                if path == "/api/integrations/connect":
+                    self._post_integration_connect(payload)
+                    return
+                if path == "/api/integrations/disconnect":
+                    self._post_integration_action(payload, "disconnect")
+                    return
+                if path == "/api/opportunities/discover":
+                    self._post_opportunity_discovery(payload)
+                    return
+                if path == "/api/opportunities/import":
+                    self._post_opportunity_import(payload)
+                    return
+                if path == "/api/opportunity-profiles":
+                    self._post_opportunity_profile(payload)
+                    return
+                if path == "/api/opportunity-profiles/activate":
+                    profile_id = payload.get("profile_id")
+                    if not isinstance(profile_id, str) or len(profile_id) > 64:
+                        raise ValueError("ملف الدستور غير صالح.")
+                    self._send_json(
+                        200,
+                        self._opportunity_service().activate_profile(profile_id),
+                    )
+                    return
+                if path == "/api/opportunity-profiles/restore":
+                    self._post_opportunity_profile_restore(payload)
                     return
                 if path.startswith("/api/approvals/"):
                     approval_id = path.rsplit("/", 1)[-1]
                     self._post_approval(approval_id, payload)
                     return
                 self._send_json(404, {"error": "not_found"})
+
+            def _opportunity_service(self):
+                from core.opportunities.service import OpportunityService
+
+                with bridge._lock:
+                    services = dict(bridge._integration_services)
+                return OpportunityService(bridge.db, services)
+
+            def _post_integration_action(self, payload, action):
+                from core.integrations.models import BUG_BOUNTY_INTEGRATION_IDS
+                from core.integrations.service import IntegrationOperationError
+
+                integration_id = payload.get("integration_id")
+                if (
+                    not isinstance(integration_id, str)
+                    or integration_id not in BUG_BOUNTY_INTEGRATION_IDS
+                ):
+                    raise ValueError("معرّف التكامل غير صالح.")
+                with bridge._lock:
+                    service = bridge._integration_services.get(integration_id)
+                if service is None:
+                    self._send_json(
+                        503,
+                        {
+                            "error": "integration_unavailable",
+                            "message": "موصل المنصة غير متاح في Nubl.",
+                        },
+                    )
+                    return
+                try:
+                    if action == "test":
+                        result = service.test_connection()
+                        self._send_json(200, result)
+                    else:
+                        service.disconnect()
+                        self._send_json(200, {"disconnected": True})
+                except IntegrationOperationError as error:
+                    messages = {
+                        "authentication_failed": "رفضت المنصة بيانات الاعتماد؛ أعد الربط.",
+                        "permission_denied": "الحساب لا يملك الصلاحية المطلوبة.",
+                        "credential_missing": "بيانات الاعتماد غير موجودة؛ أعد الربط.",
+                        "credential_store_error": "تعذر الوصول إلى Windows Credential Manager.",
+                        "rate_limited": "بلغت المنصة حد الطلبات؛ انتظر قبل المحاولة.",
+                        "timeout": "انتهت مهلة الاتصال بالمنصة.",
+                        "network_unavailable": "تعذر الاتصال بالمنصة.",
+                    }
+                    self._send_json(
+                        502,
+                        {
+                            "error": error.code,
+                            "message": messages.get(
+                                error.code,
+                                "تعذر تنفيذ طلب التكامل؛ راجع إعداداته في Nubl.",
+                            ),
+                        },
+                    )
+
+            def _post_integration_connect(self, payload):
+                from core.integrations.models import BUG_BOUNTY_INTEGRATION_IDS
+                from core.integrations.service import IntegrationOperationError
+
+                integration_id = payload.get("integration_id")
+                token = payload.get("api_token")
+                if isinstance(token, str):
+                    token = token.strip()
+                if (
+                    not isinstance(integration_id, str)
+                    or integration_id not in BUG_BOUNTY_INTEGRATION_IDS
+                    or not isinstance(token, str)
+                    or not token
+                    or len(token) > 8192
+                ):
+                    raise ValueError("بيانات ربط التكامل غير صالحة.")
+                if integration_id == "hackerone":
+                    username = payload.get("username")
+                    if username is None:
+                        username = payload.get("api_token_identifier")
+                    if not isinstance(username, str) or not username.strip():
+                        raise ValueError("اسم مستخدم HackerOne مطلوب.")
+                    username = username.strip()
+                elif integration_id == "bugcrowd":
+                    username = payload.get("region")
+                    if username not in {"us", "eu"}:
+                        raise ValueError("اختر منطقة Bugcrowd الصحيحة.")
+                else:
+                    username = "personal-access-token"
+
+                with bridge._lock:
+                    service = bridge._integration_services.get(integration_id)
+                if service is None:
+                    self._send_json(
+                        503,
+                        {
+                            "error": "integration_unavailable",
+                            "message": "موصل المنصة غير متاح في Nubl.",
+                        },
+                    )
+                    return
+                try:
+                    status = service.connect(username, token)
+                    self._send_json(
+                        200,
+                        {
+                            "connected": status.get("status") == "connected",
+                            "status": status,
+                        },
+                    )
+                except IntegrationOperationError as error:
+                    messages = {
+                        "authentication_failed": (
+                            "رفضت HackerOne بيانات الاعتماد؛ تحقق من اسم مستخدم HackerOne "
+                            "(وليس البريد الإلكتروني) ورمز API الشخصي الحالي."
+                        ),
+                        "permission_denied": "الحساب لا يملك الصلاحية المطلوبة.",
+                        "credential_store_error": "تعذر حفظ بيانات الاعتماد في Windows Credential Manager.",
+                        "rate_limited": "بلغت المنصة حد الطلبات؛ انتظر قبل المحاولة.",
+                        "timeout": "انتهت مهلة الاتصال بالمنصة.",
+                        "network_unavailable": "تعذر الاتصال بالمنصة.",
+                    }
+                    self._send_json(
+                        502,
+                        {
+                            "error": error.code,
+                            "message": messages.get(
+                                error.code,
+                                "تعذر ربط الحساب؛ راجع بيانات الاعتماد والصلاحيات.",
+                            ),
+                        },
+                    )
+
+            def _send_opportunity_error(self, error):
+                messages = {
+                    "authentication_failed": "رفضت المنصة بيانات الاعتماد؛ أعد الربط واختبر الاتصال.",
+                    "permission_denied": "الحساب لا يملك صلاحية قراءة هذا المورد.",
+                    "resource_unavailable": "البرنامج غير متاح لهذا الحساب.",
+                    "rate_limited": "بلغت المنصة حد الطلبات؛ انتظر قبل المحاولة.",
+                    "timeout": "انتهت مهلة الاتصال بالمنصة.",
+                    "network_unavailable": "تعذر الاتصال بالمنصة.",
+                    "connection_not_verified": "اختبر الاتصال الحقيقي قبل جلب البرامج.",
+                    "integration_unavailable": "مصدر البرامج غير متاح في Nubl.",
+                    "program_selection_required": "اختر برنامجاً واحداً من القائمة.",
+                }
+                self._send_json(
+                    502,
+                    {
+                        "error": error.code,
+                        "message": messages.get(
+                            error.code,
+                            "تعذر إكمال طلب البرامج؛ راجع حالة التكامل في Nubl.",
+                        ),
+                    },
+                )
+
+            def _post_opportunity_discovery(self, payload):
+                from core.integrations.service import IntegrationOperationError
+
+                integration_id = payload.get("integration_id")
+                query = payload.get("query", "")
+                mode = payload.get("mode", "manual")
+                if (
+                    not isinstance(integration_id, str)
+                    or len(integration_id) > 80
+                    or not isinstance(query, str)
+                    or len(query) > 1000
+                    or not isinstance(mode, str)
+                ):
+                    raise ValueError("طلب اكتشاف البرامج غير صالح.")
+                try:
+                    result = self._opportunity_service().discover(
+                        integration_id,
+                        query,
+                        mode,
+                    )
+                except IntegrationOperationError as error:
+                    self._send_opportunity_error(error)
+                    return
+                self._send_json(200, result)
+
+            def _post_opportunity_import(self, payload):
+                from core.integrations.service import IntegrationOperationError
+
+                integration_id = payload.get("integration_id")
+                external_program_id = payload.get("external_program_id")
+                if (
+                    not isinstance(integration_id, str)
+                    or len(integration_id) > 80
+                    or not isinstance(external_program_id, str)
+                    or len(external_program_id) > 200
+                ):
+                    raise ValueError("طلب استيراد البرنامج غير صالح.")
+                try:
+                    result = self._opportunity_service().import_selected(
+                        integration_id,
+                        external_program_id,
+                    )
+                except IntegrationOperationError as error:
+                    self._send_opportunity_error(error)
+                    return
+                self._send_json(200, result)
+
+            def _post_opportunity_profile(self, payload):
+                from core.opportunities.constitution import DEFAULT_PROFILE_ID
+
+                profile_id = payload.get("profile_id", DEFAULT_PROFILE_ID)
+                config = payload.get("config")
+                if (
+                    not isinstance(profile_id, str)
+                    or len(profile_id) > 64
+                    or not isinstance(config, dict)
+                ):
+                    raise ValueError("ملف الدستور غير صالح.")
+                self._send_json(
+                    200,
+                    self._opportunity_service().save_profile(profile_id, config),
+                )
+
+            def _post_opportunity_profile_restore(self, payload):
+                profile_id = payload.get("profile_id")
+                version = payload.get("version")
+                if (
+                    not isinstance(profile_id, str)
+                    or len(profile_id) > 64
+                    or isinstance(version, bool)
+                    or not isinstance(version, int)
+                    or version < 1
+                ):
+                    raise ValueError("إصدار ملف الدستور غير صالح.")
+                self._send_json(
+                    200,
+                    self._opportunity_service().restore_profile(
+                        profile_id,
+                        version,
+                    ),
+                )
 
             def _post_program(self, payload: dict[str, Any]):
                 name = payload.get("name")
@@ -874,6 +1798,235 @@ class LocalApiBridge:
                     notes=notes.strip(),
                 )
                 self._send_json(201, {"id": asset_id})
+
+            def _target_scope(self):
+                """Return the latest synchronized scope snapshot and local targets."""
+                from core.integrations.repository import IntegrationRepository
+                from core.opportunities.constitution import (
+                    assess_asset_review,
+                    classify_asset_type,
+                    scope_sync_is_fresh,
+                )
+                from core.opportunities.repository import OpportunityRepository
+
+                with bridge.db.connect() as connection:
+                    programs = connection.execute(
+                        "SELECT p.integration_id, p.external_program_id, p.name, "
+                        "p.program_url, p.policy, p.local_program_id, p.latest_version, "
+                        "p.access_status, p.scope_status, p.last_synced_at, "
+                        "p.source_provenance_json, v.content_json "
+                        "FROM integration_programs p "
+                        "JOIN integration_program_versions v "
+                        "ON v.integration_program_id=p.id AND v.version=p.latest_version "
+                        "ORDER BY p.name COLLATE NOCASE"
+                    ).fetchall()
+                repository = IntegrationRepository(bridge.db)
+                profile = OpportunityRepository(bridge.db).active_profile()["config"]
+                candidates = []
+                saved_keys = {
+                    (item["program_id"], item["value"])
+                    for item in bridge.db.assets()
+                }
+                for program in programs:
+                    content = json.loads(program["content_json"] or "{}")
+                    policy = content.get("policy") or program["policy"]
+                    policy_url = content.get("policy_url") or (
+                        policy.get("source_url", "")
+                        if isinstance(policy, dict)
+                        else ""
+                    )
+                    scope_items = content.get("in_scope_assets") or []
+                    if not isinstance(scope_items, list):
+                        continue
+                    for item in scope_items:
+                        identifier = _integration_asset_identifier(item)
+                        if not identifier:
+                            continue
+                        blocked = (
+                            repository.scope_blocked(
+                                program["local_program_id"], identifier
+                            )
+                            or _scope_asset_conflicts(content, identifier)
+                        )
+                        verified = (
+                            program["local_program_id"] is not None
+                            and program["access_status"] == "available"
+                            and program["scope_status"] == "available"
+                            and bool(policy or policy_url)
+                            and not blocked
+                        )
+                        last_synced_at = program["last_synced_at"]
+                        fresh = scope_sync_is_fresh(last_synced_at)
+                        verification_status = (
+                            "blocked"
+                            if blocked
+                            else "verified"
+                            if verified and fresh
+                            else "stale"
+                            if verified
+                            else "unverified"
+                        )
+                        raw_asset_type = (
+                            item.get("asset_type", "")
+                            if isinstance(item, dict)
+                            else ""
+                        )
+                        if not isinstance(raw_asset_type, str):
+                            raw_asset_type = ""
+                        classified_asset_type, _type_source = classify_asset_type(
+                            raw_asset_type, identifier
+                        )
+                        review_recommendation = assess_asset_review(
+                            {
+                                "asset_identifier": identifier,
+                                "asset_type": raw_asset_type,
+                                "last_synced_at": last_synced_at,
+                                "scope_verification_status": verification_status,
+                            },
+                            profile,
+                        )
+                        already_saved = (
+                            program["local_program_id"],
+                            identifier,
+                        ) in saved_keys
+                        candidates.append(
+                            {
+                                "id": _target_candidate_id(
+                                    program["integration_id"],
+                                    program["external_program_id"],
+                                    identifier,
+                                ),
+                                "asset_identifier": identifier,
+                                "asset_type": raw_asset_type or "unknown",
+                                "classified_asset_type": classified_asset_type,
+                                "integration_id": program["integration_id"],
+                                "program_name": program["name"],
+                                "external_program_id": program["external_program_id"],
+                                "program_id": program["local_program_id"],
+                                "policy_url": policy_url or program["program_url"],
+                                "policy_version": content.get(
+                                    "policy_version",
+                                    content.get("version", ""),
+                                ),
+                                "scope_snapshot_version": program["latest_version"],
+                                "last_synced_at": last_synced_at,
+                                "scope_freshness_status": (
+                                    "fresh" if fresh else "stale"
+                                ),
+                                "source_record_id": content.get(
+                                    "source_record_id", ""
+                                ),
+                                "data_provenance": content.get(
+                                    "data_provenance",
+                                    json.loads(
+                                        program["source_provenance_json"] or "{}"
+                                    ),
+                                ),
+                                "scope_status": "in_scope",
+                                "scope_verification_status": verification_status,
+                                "scan_authorization_status": "not_granted",
+                                "review_recommendation": review_recommendation,
+                                "selectable": (
+                                    verified and fresh and not already_saved
+                                ),
+                                "saved": already_saved,
+                                "source_url": program["program_url"],
+                            }
+                        )
+                saved = []
+                for item in bridge.db.assets():
+                    saved.append({
+                        "id": item["id"], "program_id": item["program_id"],
+                        "asset_identifier": item["value"], "asset_type": item["kind"],
+                        "scope_status": item["status"], "source_url": item["source_url"],
+                        "saved": True,
+                    })
+                return {"candidates": candidates, "saved": saved}
+
+            def _post_target_selection(self, payload: dict[str, Any]):
+                selected_ids = payload.get("target_ids")
+                if (
+                    not isinstance(selected_ids, list)
+                    or not selected_ids
+                    or len(selected_ids) > 200
+                    or any(
+                        not isinstance(candidate_id, str)
+                        or not candidate_id
+                        or len(candidate_id) > 2048
+                        for candidate_id in selected_ids
+                    )
+                ):
+                    raise ValueError("اختر هدفًا واحدًا على الأقل وبحد أقصى 200 هدف.")
+                if len(set(selected_ids)) != len(selected_ids):
+                    raise ValueError("لا تكرر الأصل نفسه في طلب الحفظ.")
+                candidates = {
+                    item["id"]: item
+                    for item in self._target_scope()["candidates"]
+                }
+                selected = []
+                for candidate_id in selected_ids:
+                    candidate = candidates.get(candidate_id)
+                    if not candidate or not candidate["selectable"]:
+                        raise ValueError(
+                            "تغير النطاق أو تعذر التحقق منه؛ حدّث الأهداف قبل الحفظ."
+                        )
+                    selected.append(candidate)
+
+                saved = []
+                existing_count = 0
+                for target in selected:
+                    program_id = target["program_id"]
+                    value = target["asset_identifier"]
+                    self._program(program_id)
+                    notes = json.dumps(
+                        {
+                            "source": "integration_sync",
+                            "integration_id": target["integration_id"],
+                            "external_program_id": target["external_program_id"],
+                            "source_record_id": target["source_record_id"],
+                            "policy_url": target["policy_url"],
+                            "policy_version": target["policy_version"],
+                            "scope_snapshot_version": target[
+                                "scope_snapshot_version"
+                            ],
+                            "last_synced_at": target["last_synced_at"],
+                            "data_provenance": target["data_provenance"],
+                            "scope_verification_status": "verified",
+                            "scan_authorization_status": "not_granted",
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    )
+                    with bridge.db.connect() as connection:
+                        exists = connection.execute(
+                            "SELECT id FROM assets WHERE program_id=? AND value=?",
+                            (program_id, value),
+                        ).fetchone()
+                    if exists:
+                        existing_count += 1
+                        asset_id = exists["id"]
+                    else:
+                        asset_id = bridge.db.add_asset(
+                            program_id,
+                            target["asset_type"] or "unknown",
+                            value,
+                            "in_scope",
+                            source_url=target["source_url"][:2048],
+                            notes=notes,
+                        )
+                    saved.append(
+                        {"id": asset_id, "value": value, "program_id": program_id}
+                    )
+                self._send_json(
+                    200,
+                    {
+                        "saved": saved,
+                        "count": len(saved),
+                        "added_count": len(saved) - existing_count,
+                        "existing_count": existing_count,
+                        "scan_authorization_status": "not_granted",
+                    },
+                )
 
             def _post_finding(self, payload: dict[str, Any]):
                 program_id = payload.get("program_id")
@@ -959,6 +2112,142 @@ class LocalApiBridge:
                 )
                 view["network_enabled"] = False
                 self._send_json(200, view)
+
+            def _post_plan_step_decision(self, payload: dict[str, Any]):
+                from core.runner.coordinator import TaskCoordinator
+
+                plan_id = payload.get("plan_id")
+                step_id = payload.get("step_id")
+                decision = payload.get("decision")
+                reason = payload.get("reason", "")
+                if (
+                    not isinstance(plan_id, str)
+                    or not plan_id.strip()
+                    or len(plan_id) > 128
+                ):
+                    raise ValueError("معرّف الخطة مطلوب.")
+                if not isinstance(step_id, str) or not step_id.strip() or len(step_id) > 128:
+                    raise ValueError("معرّف العملية مطلوب.")
+                if decision not in {"approved", "rejected"}:
+                    raise ValueError("قرار العملية غير صالح.")
+                if not isinstance(reason, str) or len(reason) > 1000:
+                    raise ValueError("سبب القرار غير صالح.")
+                coordinator = TaskCoordinator(bridge.db)
+                restored = coordinator.gate.restore(plan_id)
+                if restored is None:
+                    self._send_json(404, {"error": "plan_not_found"})
+                    return
+                view = coordinator.decide_step(
+                    restored["plan"], step_id, decision, reason=reason
+                )
+                view["network_enabled"] = False
+                self._send_json(200, view)
+
+            def _post_task_plan(self, payload: dict[str, Any]):
+                self._send_json(201, bridge._create_local_task_plan(payload))
+
+            def _post_plan_execute(self, payload: dict[str, Any]):
+                plan_id = payload.get("plan_id")
+                if not isinstance(plan_id, str) or not plan_id.strip() or len(plan_id) > 128:
+                    raise ValueError("معرّف الخطة مطلوب.")
+                try:
+                    result = bridge._execute_task_plan(plan_id)
+                except KeyError:
+                    self._send_json(404, {"error": "plan_not_found"})
+                    return
+                self._send_json(200, result)
+
+            def _post_plan_schedule(self, payload: dict[str, Any]):
+                from core.policy_engine import PolicyEngine
+                from core.runner.coordinator import TaskCoordinator
+                from tool_registry import ToolRegistry
+
+                plan_id = payload.get("plan_id")
+                interval_seconds = payload.get("interval_seconds")
+                if not isinstance(plan_id, str) or not plan_id.strip() or len(plan_id) > 128:
+                    raise ValueError("معرّف الخطة مطلوب.")
+                if (
+                    isinstance(interval_seconds, bool)
+                    or not isinstance(interval_seconds, int)
+                    or not 60 <= interval_seconds <= 604800
+                ):
+                    raise ValueError("الفاصل الزمني يجب أن يكون بين دقيقة وسبعة أيام.")
+                coordinator = TaskCoordinator(bridge.db)
+                restored = coordinator.gate.restore(plan_id)
+                if restored is None:
+                    self._send_json(404, {"error": "plan_not_found"})
+                    return
+                plan = restored["plan"]
+                if not coordinator.gate.is_approved(plan):
+                    raise PermissionError("يلزم اعتماد الخطة قبل جدولتها.")
+                policy = PolicyEngine(bridge.db).current()
+                if policy["automation_mode"] == "manual":
+                    raise PermissionError(
+                        "وضع الإذن لكل عملية لا يسمح بالجدولة المتكررة؛ "
+                        "شغّل الخطة بعد الموافقة على كل عملية."
+                    )
+                step_states = coordinator.gate.step_states(plan)
+                if any(
+                    (step_states.get(step.id) or {}).get("state") != "approved"
+                    for step in plan.steps
+                    if coordinator._needs_independent_approval(step)
+                ):
+                    raise PermissionError(
+                        "يجب اعتماد كل خطوة مطلوبة بشرياً قبل جدولة الخطة."
+                    )
+                bridge._assert_plan_scope_current(plan)
+                registry = ToolRegistry()
+                registry.bind_database(bridge.db)
+                bridge._local_plan_arguments(plan, registry)
+                limits = policy["limits"]
+                max_retries = payload.get("max_retries", limits["max_retries"])
+                if (
+                    isinstance(max_retries, bool)
+                    or not isinstance(max_retries, int)
+                    or not 0 <= max_retries <= limits["max_retries"]
+                ):
+                    raise ValueError("إعادات المحاولة يجب ألا تتجاوز حد السياسة الحالي.")
+                try:
+                    schedule = bridge.task_scheduler.create(
+                        plan_id=plan.plan_id,
+                        plan_version=plan.version,
+                        plan_fingerprint=plan.fingerprint(),
+                        program_id=plan.program_id,
+                        interval_seconds=interval_seconds,
+                        max_retries=max_retries,
+                    )
+                except RuntimeError as error:
+                    self._send_json(409, {"error": str(error)})
+                    return
+                self._send_json(201, {**schedule, "network_enabled": False})
+
+            def _post_schedule_action(self, path: str, payload: dict[str, Any]):
+                parts = path.strip("/").split("/")
+                if len(parts) != 4 or parts[1] != "schedules":
+                    self._send_json(404, {"error": "not_found"})
+                    return
+                try:
+                    schedule_id = int(parts[2])
+                except ValueError as error:
+                    raise ValueError("معرّف الجدول غير صالح.") from error
+                action = parts[3]
+                try:
+                    if action == "pause":
+                        result = bridge.task_scheduler.pause(schedule_id)
+                    elif action == "resume":
+                        result = bridge.task_scheduler.resume(schedule_id)
+                    elif action == "cancel":
+                        result = bridge.task_scheduler.cancel(schedule_id)
+                    else:
+                        self._send_json(404, {"error": "not_found"})
+                        return
+                except KeyError:
+                    self._send_json(404, {"error": "schedule_not_found"})
+                    return
+                except RuntimeError as error:
+                    self._send_json(409, {"error": str(error)})
+                    return
+                self._send_json(200, result)
 
             def _post_policy(self, payload: dict[str, Any]):
                 from core.policy_engine import PolicyEngine, PolicyError

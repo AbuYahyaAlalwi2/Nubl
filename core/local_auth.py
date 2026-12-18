@@ -87,24 +87,6 @@ class LocalAuthStore:
         self.db.record_audit("local_session.created", "local_session", None, "local-only")
         return {"token": token, "user": {"name": account["name"], "email": account["email"]}}
 
-    def create_local_session(self) -> dict:
-        with self.db.connect() as connection:
-            account = connection.execute(
-                "SELECT name, email FROM nubl_local_account WHERE id = 1"
-            ).fetchone()
-        if account is None:
-            raise PermissionError("أنشئ حساب Nubl المحلي أولاً.")
-        token = secrets.token_urlsafe(_TOKEN_BYTES)
-        with self.db.connect(write=True) as connection:
-            self._insert_session(connection, token, utc_now())
-        self.db.record_audit(
-            "local_session.created",
-            "local_session",
-            None,
-            "local-only",
-        )
-        return {"token": token, "user": {"name": account["name"], "email": account["email"]}}
-
     def restore(self, token: str) -> dict | None:
         token_hash = self._token_hash(token)
         if token_hash is None:
